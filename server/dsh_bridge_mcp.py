@@ -32,8 +32,11 @@ HEAVY_TURN_THRESHOLD = 200_000
 DEFAULT_CONFIG: Dict[str, Any] = {
     "provider": "auto",
     "dsh_home": "",
+    "antigravity_app_data_dir": "",
     "roles": {
+        "explore": {"model": "deepseek-flash", "effort": "medium", "sandbox": "read-only"},
         "code": {"model": "deepseek-flash", "effort": "medium", "sandbox": "workspace-write"},
+        "write": {"model": "deepseek-flash", "effort": "medium", "sandbox": "workspace-write"},
         "review": {"model": "deepseek-reasoner", "effort": "high", "sandbox": "read-only"},
         "brainstorm": {"model": "deepseek-reasoner", "effort": "high", "sandbox": "read-only"},
     },
@@ -41,10 +44,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "max_24h_blended_tokens": 5_000_000,
         "max_24h_cost_usd": 0.0,
         "max_turn_blended_tokens": 500_000,
-        "max_tool_calls_by_role": {"code": 300, "review": 200, "brainstorm": 200},
-        "max_model_steps_by_role": {"code": 200, "review": 120, "brainstorm": 120},
+        "max_tool_calls_by_role": {"explore": 250, "code": 300, "write": 200, "review": 200, "brainstorm": 200},
+        "max_model_steps_by_role": {"explore": 150, "code": 200, "write": 150, "review": 120, "brainstorm": 120},
         "max_heavy_turns_24h": 5,
         "max_escalated_24h": 3,
+    },
+    "output": {
+        "max_return_chars": 4000,
+        "full_output_dir": "",
     },
     "auto_compact": {
         "enabled": True,
@@ -163,8 +170,10 @@ def load_bridge_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
         cfg["provider"] = os.environ["DSH_BRIDGE_PROVIDER"].strip()
     if os.environ.get("DSH_BRIDGE_DSH_HOME"):
         cfg["dsh_home"] = os.environ["DSH_BRIDGE_DSH_HOME"].strip()
+    if os.environ.get("DSH_BRIDGE_AGY_APP_DATA_DIR"):
+        cfg["antigravity_app_data_dir"] = os.environ["DSH_BRIDGE_AGY_APP_DATA_DIR"].strip()
 
-    for role in ("code", "review", "brainstorm"):
+    for role in ("explore", "code", "write", "review", "brainstorm"):
         upper = role.upper()
         m_env = os.environ.get(f"DSH_BRIDGE_{upper}_MODEL")
         e_env = os.environ.get(f"DSH_BRIDGE_{upper}_EFFORT")
@@ -193,6 +202,15 @@ def load_bridge_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
             cfg["limits"]["max_24h_cost_usd"] = float(raw_cost)
         except ValueError:
             pass
+
+    raw_max_chars = os.environ.get("DSH_BRIDGE_MAX_RETURN_CHARS")
+    if raw_max_chars:
+        try:
+            cfg["output"]["max_return_chars"] = int(raw_max_chars)
+        except ValueError:
+            pass
+    if os.environ.get("DSH_BRIDGE_FULL_OUTPUT_DIR"):
+        cfg["output"]["full_output_dir"] = os.environ["DSH_BRIDGE_FULL_OUTPUT_DIR"].strip()
 
     cfg["auto_compact"]["enabled"] = _parse_bool_env(
         os.environ.get("DSH_BRIDGE_AUTO_COMPACT"), bool(cfg["auto_compact"].get("enabled", True))
@@ -515,6 +533,138 @@ def compute_blended_tokens(usage: Optional[Dict[str, Any]], model: str = "deepse
     }
 
 
+def resolve_antigravity_app_data_dir(cfg: Optional[Dict[str, Any]] = None) -> Path:
+    raw = (
+        str((cfg or {}).get("antigravity_app_data_dir") or "").strip()
+        or os.environ.get("DSH_BRIDGE_AGY_APP_DATA_DIR", "").strip()
+        or os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    )
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".gemini" / "antigravity"
+
+
+def _find_transcript_file(app_data_dir: Path, conversation_id: Optional[str]) -> Tuple[Optional[str], Optional[Path]]:
+    brain_dir = app_data_dir / "brain"
+    if not brain_dir.is_dir():
+        return conversation_id, None
+    cid = (conversation_id or "").strip() or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if cid:
+        cand = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        return cid, cand if cand.is_file() else None
+
+    latest_path: Optional[Path] = None
+    latest_mtime = -1.0
+    latest_cid: Optional[str] = None
+    for cand in brain_dir.glob("*/.system_generated/logs/transcript.jsonl"):
+        try:
+            st = cand.stat()
+            if st.st_mtime > latest_mtime:
+                latest_mtime = st.st_mtime
+                latest_path = cand
+                latest_cid = cand.parent.parent.parent.name
+        except Exception:
+            continue
+    return latest_cid, latest_path
+
+
+def read_antigravity_transcript_usage(
+    app_data_dir: Path,
+    *,
+    conversation_id: Optional[str] = None,
+    since: Optional[datetime.datetime] = None,
+    until: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Aggregate exact token telemetry from Antigravity's local transcript.jsonl."""
+    resolved_cid, transcript_path = _find_transcript_file(app_data_dir, conversation_id)
+    if transcript_path is None or not transcript_path.is_file():
+        return {
+            "found": False,
+            "conversation_id": resolved_cid or "",
+            "transcript_path": str(transcript_path) if transcript_path else "",
+            "steps": 0,
+            "uncached_input": 0,
+            "cached_input": 0,
+            "output": 0,
+            "blended_tokens": 0,
+            "total_tokens": 0,
+            "cache_hit_pct": 0.0,
+            "by_model": {},
+        }
+
+    steps = 0
+    uncached = 0
+    cached = 0
+    output = 0
+    by_model: Dict[str, Dict[str, int]] = {}
+    first_ts: Optional[str] = None
+    last_ts: Optional[str] = None
+
+    for raw in transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if not any(k in obj for k in ("input_tokens", "cache_read_tokens", "output_tokens")):
+            continue
+
+        dt = parse_iso(obj.get("created_at"))
+        if since and (dt is None or dt < since):
+            continue
+        if until and (dt is None or dt > until):
+            continue
+
+        row_in = int(obj.get("input_tokens") or 0)
+        row_cached = int(obj.get("cache_read_tokens") or 0)
+        row_out = int(obj.get("output_tokens") or 0)
+        model = str(obj.get("model") or "unknown")
+
+        steps += 1
+        uncached += row_in
+        cached += row_cached
+        output += row_out
+        if first_ts is None and obj.get("created_at"):
+            first_ts = str(obj.get("created_at"))
+        if obj.get("created_at"):
+            last_ts = str(obj.get("created_at"))
+
+        m_bucket = by_model.setdefault(
+            model,
+            {"steps": 0, "uncached_input": 0, "cached_input": 0, "output": 0, "blended_tokens": 0, "total_tokens": 0},
+        )
+        m_bucket["steps"] += 1
+        m_bucket["uncached_input"] += row_in
+        m_bucket["cached_input"] += row_cached
+        m_bucket["output"] += row_out
+        m_bucket["blended_tokens"] += row_in + row_out
+        m_bucket["total_tokens"] += row_in + row_cached + row_out
+
+    total_in = uncached + cached
+    hit_pct = round((cached / total_in) * 100.0, 1) if total_in > 0 else 0.0
+    blended = uncached + output
+    total_tokens = uncached + cached + output
+    return {
+        "found": True,
+        "conversation_id": resolved_cid or "",
+        "transcript_path": str(transcript_path),
+        "steps": steps,
+        "uncached_input": uncached,
+        "cached_input": cached,
+        "output": output,
+        "blended_tokens": blended,
+        "total_tokens": total_tokens,
+        "cache_hit_pct": hit_pct,
+        "first_step_at": first_ts,
+        "last_step_at": last_ts,
+        "by_model": by_model,
+    }
+
+
 def fetch_fleet_monitor_summary(fleet_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Query local 0-token NPU/GPU fleet monitor bypassing HTTP_PROXY."""
     if not fleet_cfg.get("enabled"):
@@ -666,6 +816,10 @@ class ActiveTurnState:
         sandbox: str,
         cwd: str,
         session_id: Optional[str],
+        task_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        max_return_chars: int = 4000,
+        full_output_dir: Optional[Path] = None,
         allow_heavy_turn: bool = False,
         escalated_effort: bool = False,
         fork_mode: Optional[str] = None,
@@ -678,6 +832,11 @@ class ActiveTurnState:
         self.sandbox = sandbox
         self.cwd = cwd
         self.session_id = session_id or f"pending-{uuid.uuid4().hex[:8]}"
+        self.task_id = task_id or ""
+        self.conversation_id = conversation_id or ""
+        self.max_return_chars = max(0, int(max_return_chars))
+        self.full_output_dir = full_output_dir
+        self.full_output_path: Optional[Path] = None
         self.allow_heavy_turn = allow_heavy_turn
         self.escalated_effort = escalated_effort
         self.fork_mode = fork_mode
@@ -748,6 +907,10 @@ class ActiveTurnState:
             },
             "recent_actions": list(self.recent_actions),
         }
+        if self.task_id:
+            out["task_id"] = self.task_id
+        if self.conversation_id:
+            out["conversation_id"] = self.conversation_id
         if self.fork_mode:
             out["fork_mode"] = self.fork_mode
         if self.parent_session_id:
@@ -759,7 +922,30 @@ class ActiveTurnState:
         if self.error_message:
             out["error"] = self.error_message
         if self.status != "in_progress":
-            out["final_text"] = self.final_text or "".join(self.text_chunks)
+            raw_text = self.final_text or "".join(self.text_chunks)
+            if self.max_return_chars > 0 and len(raw_text) > self.max_return_chars:
+                if self.full_output_path is None and self.full_output_dir is not None:
+                    self.full_output_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+                    safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.session_id)
+                    out_file = self.full_output_dir / f"{safe_sid}_{stamp}.txt"
+                    out_file.write_text(raw_text, encoding="utf-8")
+                    self.full_output_path = out_file
+                head_len = max(1, int(self.max_return_chars * 0.6))
+                tail_len = max(1, int(self.max_return_chars * 0.3))
+                omitted = max(0, len(raw_text) - head_len - tail_len)
+                saved_note = f" full output saved to {self.full_output_path}" if self.full_output_path else ""
+                out["final_text"] = (
+                    f"{raw_text[:head_len]}\n\n"
+                    f"... [truncated {omitted} chars to protect orchestrator context;{saved_note}] ...\n\n"
+                    f"{raw_text[-tail_len:]}"
+                )
+                out["final_text_truncated"] = True
+                out["final_text_total_chars"] = len(raw_text)
+                if self.full_output_path is not None:
+                    out["full_output_path"] = str(self.full_output_path)
+            else:
+                out["final_text"] = raw_text
         return out
 
 
@@ -774,6 +960,7 @@ class DSHBridge:
     ) -> None:
         self.cfg = load_bridge_config(config_path)
         self.dsh_home = resolve_dsh_home(self.cfg)
+        self.antigravity_app_data_dir = resolve_antigravity_app_data_dir(self.cfg)
         self.ledger = UsageLedger(ledger_path or resolve_default_ledger_path())
         self.base_cmd = resolve_dsh_base_cmd()
         self._lock = threading.RLock()
@@ -991,7 +1178,11 @@ class DSHBridge:
             {
                 "kind": "turn",
                 "timestamp": utc_iso(turn.finished_at or utc_now()),
+                "started_at": utc_iso(turn.started_at),
+                "finished_at": utc_iso(turn.finished_at or utc_now()),
                 "session_id": turn.session_id,
+                "task_id": turn.task_id or None,
+                "conversation_id": turn.conversation_id or None,
                 "cwd": turn.cwd,
                 "role": turn.role,
                 "model": turn.model,
@@ -1189,6 +1380,8 @@ class DSHBridge:
         effort: str,
         sandbox: str,
         session_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
         add_dirs: Optional[List[str]] = None,
         allow_24h_overage: bool = False,
         allow_heavy_turn: bool = False,
@@ -1210,6 +1403,13 @@ class DSHBridge:
         if not Path(resolved_cwd).is_dir():
             return {"status": "failed", "error": f"Working directory does not exist: {resolved_cwd}"}
 
+        out_cfg = self.cfg.get("output", {})
+        max_return_chars = int(out_cfg.get("max_return_chars") or 0)
+        raw_out_dir = str(out_cfg.get("full_output_dir") or "").strip()
+        full_output_dir = Path(raw_out_dir).expanduser() if raw_out_dir else (self.ledger.path.parent / "dsh_outputs")
+
+        effective_cid = (conversation_id or "").strip() or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or None
+
         cmd, env, patch_path = self._build_dsh_command(
             prompt=prompt,
             model=model,
@@ -1224,6 +1424,10 @@ class DSHBridge:
             sandbox=sandbox,
             cwd=resolved_cwd,
             session_id=session_id,
+            task_id=task_id,
+            conversation_id=effective_cid,
+            max_return_chars=max_return_chars,
+            full_output_dir=full_output_dir,
             allow_heavy_turn=allow_heavy_turn,
             escalated_effort=(role == "code" and effort in ("high", "xhigh", "max")),
             fork_mode=fork_mode,
@@ -1379,7 +1583,7 @@ class DSHBridge:
         if not prompt:
             return {"status": "failed", "error": "prompt is required"}
         role = str(args.get("role") or "code").strip().lower()
-        if role not in ("code", "review", "brainstorm"):
+        if role not in ("explore", "code", "write", "review", "brainstorm"):
             return {"status": "failed", "error": f"Invalid role: {role}"}
 
         role_cfg = self.cfg["roles"][role]
@@ -1388,6 +1592,8 @@ class DSHBridge:
         sandbox = str(args.get("sandbox") or role_cfg["sandbox"]).strip()
         cwd = str(args.get("cwd") or os.getcwd()).strip()
         session_id = str(args.get("session_id") or "").strip() or None
+        task_id = str(args.get("task_id") or "").strip() or None
+        conversation_id = str(args.get("conversation_id") or "").strip() or None
         add_dirs = [str(d) for d in (args.get("add_dirs") or []) if d]
 
         return self._launch_turn(
@@ -1398,6 +1604,8 @@ class DSHBridge:
             effort=effort,
             sandbox=sandbox,
             session_id=session_id,
+            task_id=task_id,
+            conversation_id=conversation_id,
             add_dirs=add_dirs,
             allow_24h_overage=bool(args.get("allow_24h_overage", False)),
             allow_heavy_turn=bool(args.get("allow_heavy_turn", False)),
@@ -1434,6 +1642,8 @@ class DSHBridge:
         cwd = str(args.get("cwd") or (prev.cwd if prev else os.getcwd()))
         role = prev.role if prev else "code"
         role_cfg = self.cfg["roles"][role]
+        task_id = str(args.get("task_id") or (prev.task_id if prev else "")).strip() or None
+        conversation_id = str(args.get("conversation_id") or (prev.conversation_id if prev else "")).strip() or None
         steer_prompt = f"[MID-TURN STEERING FROM ORCHESTRATOR]\n{instruction}"
         return self._launch_turn(
             prompt=steer_prompt,
@@ -1443,6 +1653,8 @@ class DSHBridge:
             effort=prev.effort if prev else role_cfg["effort"],
             sandbox=prev.sandbox if prev else role_cfg["sandbox"],
             session_id=sid,
+            task_id=task_id,
+            conversation_id=conversation_id,
             allow_24h_overage=bool(args.get("allow_24h_overage", False)),
             allow_heavy_turn=bool(args.get("allow_heavy_turn", False)),
             allow_escalated=bool(args.get("allow_escalated", False)),
@@ -1457,6 +1669,8 @@ class DSHBridge:
         with self._lock:
             parent_turn = self._turns.get(parent_sid)
         cwd = str(args.get("cwd") or (parent_turn.cwd if parent_turn else os.getcwd()))
+        task_id = str(args.get("task_id") or (parent_turn.task_id if parent_turn else "")).strip() or None
+        conversation_id = str(args.get("conversation_id") or (parent_turn.conversation_id if parent_turn else "")).strip() or None
         review_cfg = self.cfg["roles"]["review"]
         model = str(args.get("model") or review_cfg["model"]).strip()
         effort = str(args.get("effort") or review_cfg["effort"]).strip()
@@ -1471,6 +1685,8 @@ class DSHBridge:
                 effort=effort,
                 sandbox="read-only",
                 session_id=forked_sid,
+                task_id=task_id,
+                conversation_id=conversation_id,
                 fork_mode="physical_clone",
                 parent_session_id=parent_sid,
                 allow_24h_overage=bool(args.get("allow_24h_overage", False)),
@@ -1490,6 +1706,8 @@ class DSHBridge:
             effort=effort,
             sandbox="read-only",
             session_id=None,
+            task_id=task_id,
+            conversation_id=conversation_id,
             fork_mode="summary_fallback",
             parent_session_id=parent_sid,
             allow_24h_overage=bool(args.get("allow_24h_overage", False)),
@@ -1526,6 +1744,122 @@ class DSHBridge:
         self.ledger.append({"kind": "session_closed", "timestamp": utc_iso(), "session_id": sid})
         return {"status": "closed", "session_id": sid}
 
+    def tool_task_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Compare Antigravity vs DSH real token usage for a task or conversation (0 LLM cost)."""
+        task_id = str(args.get("task_id") or "").strip() or None
+        conversation_id = str(args.get("conversation_id") or "").strip() or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or None
+        scope = str(args.get("scope") or "auto").strip().lower()
+        since_dt = parse_iso(args.get("since"))
+        until_dt = parse_iso(args.get("until"))
+
+        all_turns = [e for e in self.ledger.read_all() if e.get("kind") == "turn"]
+        if task_id:
+            dsh_turns = [
+                e for e in all_turns
+                if e.get("task_id") == task_id and (not conversation_id or not e.get("conversation_id") or e.get("conversation_id") == conversation_id)
+            ]
+        elif conversation_id:
+            dsh_turns = [e for e in all_turns if e.get("conversation_id") == conversation_id]
+        else:
+            dsh_turns = [e for e in self.ledger.recent_entries(24.0) if e.get("kind") == "turn"]
+
+        if not conversation_id:
+            for e in reversed(dsh_turns):
+                if e.get("conversation_id"):
+                    conversation_id = str(e["conversation_id"])
+                    break
+
+        dsh_uncached = sum(int(e.get("uncached_input") or 0) for e in dsh_turns)
+        dsh_cached = sum(int(e.get("cached_input") or 0) for e in dsh_turns)
+        dsh_cache_write = sum(int(e.get("cache_write") or 0) for e in dsh_turns)
+        dsh_output = sum(int(e.get("output") or 0) for e in dsh_turns)
+        dsh_blended = sum(int(e.get("blended_tokens") or 0) for e in dsh_turns)
+        dsh_total = dsh_uncached + dsh_cached + dsh_cache_write + dsh_output
+        dsh_cost = round(sum(float(e.get("est_cost_usd") or 0.0) for e in dsh_turns), 6)
+        dsh_in_total = dsh_uncached + dsh_cached + dsh_cache_write
+        dsh_hit = round((dsh_cached / dsh_in_total) * 100.0, 1) if dsh_in_total > 0 else 0.0
+
+        by_role: Dict[str, Dict[str, int]] = {}
+        by_model: Dict[str, Dict[str, int]] = {}
+        start_times: List[datetime.datetime] = []
+        end_times: List[datetime.datetime] = []
+        for e in dsh_turns:
+            st = parse_iso(e.get("started_at") or e.get("timestamp"))
+            et = parse_iso(e.get("finished_at") or e.get("timestamp"))
+            if st:
+                start_times.append(st)
+            if et:
+                end_times.append(et)
+            for key, bucket in ((str(e.get("role") or "code"), by_role), (str(e.get("model") or "unknown"), by_model)):
+                b = bucket.setdefault(key, {"turns": 0, "blended_tokens": 0, "cached_input": 0, "output": 0})
+                b["turns"] += 1
+                b["blended_tokens"] += int(e.get("blended_tokens") or 0)
+                b["cached_input"] += int(e.get("cached_input") or 0)
+                b["output"] += int(e.get("output") or 0)
+
+        effective_scope = scope
+        if effective_scope == "auto":
+            if since_dt or until_dt:
+                effective_scope = "task_window"
+            elif task_id and start_times and conversation_id:
+                other_tasks = {
+                    e.get("task_id")
+                    for e in all_turns
+                    if e.get("conversation_id") == conversation_id and e.get("task_id") and e.get("task_id") != task_id
+                }
+                effective_scope = "task_window" if other_tasks else "conversation"
+            else:
+                effective_scope = "conversation"
+
+        win_since = since_dt
+        win_until = until_dt
+        if effective_scope == "task_window" and start_times and end_times:
+            if win_since is None:
+                win_since = min(start_times) - datetime.timedelta(seconds=120)
+            if win_until is None:
+                win_until = max(end_times) + datetime.timedelta(seconds=60)
+
+        agy = read_antigravity_transcript_usage(
+            self.antigravity_app_data_dir,
+            conversation_id=conversation_id,
+            since=win_since,
+            until=win_until,
+        )
+
+        agy_blended = int(agy["blended_tokens"])
+        agy_total = int(agy["total_tokens"])
+        sum_blended = agy_blended + dsh_blended
+        sum_total = agy_total + dsh_total
+        comparison = {
+            "scope_used": effective_scope,
+            "window_since": utc_iso(win_since) if win_since else None,
+            "window_until": utc_iso(win_until) if win_until else None,
+            "blended_ratio_agy_to_dsh": f"1 : {round(dsh_blended / agy_blended, 2)}" if agy_blended > 0 and dsh_blended > 0 else ("N/A" if dsh_blended == 0 else "0 : 1"),
+            "total_ratio_agy_to_dsh": f"1 : {round(dsh_total / agy_total, 2)}" if agy_total > 0 and dsh_total > 0 else ("N/A" if dsh_total == 0 else "0 : 1"),
+            "dsh_share_blended_pct": round((dsh_blended / sum_blended) * 100.0, 1) if sum_blended > 0 else 0.0,
+            "dsh_share_total_pct": round((dsh_total / sum_total) * 100.0, 1) if sum_total > 0 else 0.0,
+        }
+
+        return {
+            "task_id": task_id,
+            "conversation_id": agy.get("conversation_id") or conversation_id or "",
+            "dsh": {
+                "turns": len(dsh_turns),
+                "uncached_input": dsh_uncached,
+                "cached_input": dsh_cached,
+                "cache_write": dsh_cache_write,
+                "output": dsh_output,
+                "blended_tokens": dsh_blended,
+                "total_tokens": dsh_total,
+                "cache_hit_pct": dsh_hit,
+                "est_cost_usd": dsh_cost,
+                "by_role": by_role,
+                "by_model": by_model,
+            },
+            "antigravity": agy,
+            "comparison": comparison,
+        }
+
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
@@ -1541,8 +1875,10 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "properties": {
                 "prompt": {"type": "string", "description": "Task instruction for DSH."},
                 "cwd": {"type": "string", "description": "Absolute working directory path."},
-                "role": {"type": "string", "enum": ["code", "review", "brainstorm"], "default": "code"},
+                "role": {"type": "string", "enum": ["explore", "code", "write", "review", "brainstorm"], "default": "code"},
                 "session_id": {"type": "string", "description": "Existing DSH session_id to resume warmly."},
+                "task_id": {"type": "string", "description": "Optional task identifier for dual-side token reporting."},
+                "conversation_id": {"type": "string", "description": "Optional Antigravity conversation ID for token reporting."},
                 "model": {"type": "string", "description": "Optional model override."},
                 "effort": {"type": "string", "description": "Optional effort override."},
                 "sandbox": {"type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"]},
@@ -1575,6 +1911,8 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "session_id": {"type": "string"},
                 "instruction": {"type": "string"},
                 "cwd": {"type": "string"},
+                "task_id": {"type": "string"},
+                "conversation_id": {"type": "string"},
             },
             "required": ["session_id", "instruction"],
         },
@@ -1588,6 +1926,8 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "session_id": {"type": "string", "description": "Parent coding session_id to fork."},
                 "prompt": {"type": "string", "description": "Audit prompt."},
                 "cwd": {"type": "string"},
+                "task_id": {"type": "string"},
+                "conversation_id": {"type": "string"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
             },
@@ -1610,6 +1950,20 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {"session_id": {"type": "string"}},
             "required": ["session_id"],
+        },
+    },
+    {
+        "name": "dsh_task_report",
+        "description": "0-LLM-cost dual-side token usage comparison (Antigravity transcript.jsonl vs DSH ledger) for a task or conversation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task identifier passed to dsh_start."},
+                "conversation_id": {"type": "string", "description": "Antigravity conversation ID (defaults to active conversation)."},
+                "scope": {"type": "string", "enum": ["auto", "task_window", "conversation"], "default": "auto"},
+                "since": {"type": "string", "description": "Optional ISO-8601 start timestamp filter."},
+                "until": {"type": "string", "description": "Optional ISO-8601 end timestamp filter."},
+            },
         },
     },
 ]
@@ -1637,6 +1991,7 @@ class MCPStdioServer:
             "dsh_fork_review": self.bridge.tool_fork_review,
             "dsh_interrupt": self.bridge.tool_interrupt,
             "dsh_close": self.bridge.tool_close,
+            "dsh_task_report": self.bridge.tool_task_report,
         }
         fn = handlers.get(name)
         if fn is None:
@@ -1658,7 +2013,7 @@ class MCPStdioServer:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "dsh-bridge", "version": "0.1.0"},
+                    "serverInfo": {"name": "dsh-bridge", "version": "0.2.0"},
                 },
             }
         if method == "ping":

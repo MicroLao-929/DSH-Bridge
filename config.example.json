@@ -1,9 +1,20 @@
 {
-  "_comment": "Copy to dsh_bridge.config.json (or run `python scripts/setup.py`) to customize. provider='auto' inspects ~/.dsh/profiles/desktop/cordis.patch.yml (falls back to deepseek-account if signed in or deepseek-official).",
+  "_comment": "Copy to dsh_bridge.config.json (or run `python scripts/setup.py`) to customize. provider='auto' inspects ~/.dsh/profiles/desktop/cordis.patch.yml.",
   "provider": "auto",
   "dsh_home": "",
+  "antigravity_app_data_dir": "",
   "roles": {
+    "explore": {
+      "model": "deepseek-flash",
+      "effort": "medium",
+      "sandbox": "read-only"
+    },
     "code": {
+      "model": "deepseek-flash",
+      "effort": "medium",
+      "sandbox": "workspace-write"
+    },
+    "write": {
       "model": "deepseek-flash",
       "effort": "medium",
       "sandbox": "workspace-write"
@@ -24,17 +35,25 @@
     "max_24h_cost_usd": 0.0,
     "max_turn_blended_tokens": 500000,
     "max_tool_calls_by_role": {
+      "explore": 250,
       "code": 300,
+      "write": 200,
       "review": 200,
       "brainstorm": 200
     },
     "max_model_steps_by_role": {
+      "explore": 150,
       "code": 200,
+      "write": 150,
       "review": 120,
       "brainstorm": 120
     },
     "max_heavy_turns_24h": 5,
     "max_escalated_24h": 3
+  },
+  "output": {
+    "max_return_chars": 4000,
+    "full_output_dir": ""
   },
   "auto_compact": {
     "enabled": true,

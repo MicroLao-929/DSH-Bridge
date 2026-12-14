@@ -1,7 +1,7 @@
 {
   "name": "dsh-bridge",
-  "version": "0.1.0",
-  "description": "Budget-guarded local MCP bridge connecting Gemini CLI / Antigravity to DeepSeek Harness (dsh headless).",
+  "version": "0.2.0",
+  "description": "Quality-first local MCP bridge connecting Gemini CLI / Antigravity to DeepSeek Harness (dsh headless) with dual-side token reporting.",
   "mcpServers": {
     "dsh-bridge": {
       "command": "python3",

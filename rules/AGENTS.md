@@ -1,25 +1,33 @@
-# Multi-Model Collaboration & DSH Bridge Discipline
+# Multi-Model Collaboration & Quality-First Max-Offload Discipline (`DSH-Bridge`)
 
-1. **Explicit Authorization Gate for DSH**:
-   - Only invoke `dsh_start` / `dsh_fork_review` when the user explicitly requests DeepSeek / DSH assistance, or after asking the user and receiving explicit confirmation.
-   - Never invoke DSH unprompted or in unattended overnight / multi-wave loops. (0-token `dsh_status` checks are always safe.)
+1. **Core Principle — Route by Verifiability & Decision Risk, Not Arbitrary Quotas**:
+   - **Antigravity (Architect, Auditor & Sole Orchestrator)**: Owns ambiguous requirement clarification, architecture & root-cause decisions, interface contracts, cross-turn invariants, final diff/document acceptance, tiny 1–5 line edits, and direct takeover if DSH stalls.
+   - **DSH (`dsh-bridge` — Primary Execution Workforce)**: Owns as much deterministic, objectively verifiable heavy work as possible so Antigravity context stays lean and focused:
+     - `explore` (`deepseek-flash`, `read-only`): Large codebase surveys, call-chain tracing, log/paper distillation into structured summaries.
+     - `code` (`deepseek-flash`, `workspace-write`): Feature implementation, multi-file refactors, unit tests, and self-fixing build/test loops.
+     - `write` (`deepseek-flash`, `workspace-write`): Long technical articles, reports, and presentation drafts written directly to disk files from Antigravity's outline & data rules.
+     - `review` / `brainstorm` (`deepseek-reasoner`, `read-only`): Independent first-pass defect audits (`dsh_fork_review`) and deep root-cause breakthroughs.
+   - Nested DSH subagents stay off (`disable_multi_agent=true`) so execution remains transparent and bounded.
 
-2. **Four-Role Division of Labor**:
-   - **Primary Gemini Session (Architect, Auditor & Sole Orchestrator)**: Owns user communication, architecture & root-cause planning, cross-turn invariants, line-by-line diff audits, summaries, and targeted 1–3 file core edits.
-   - **Fast / Flash Subagents (`Model="flash"` / lightweight workers)**: Own parallel read-only exploration, log/benchmark parsing, test execution, and low-risk scripts/tests/configs/docs.
-   - **DSH `code` Role (Default `deepseek-flash` / `medium`, `workspace-write`)**: Heavy multi-file refactors (3+ files), low-level systems/kernel coding, and long self-fixing coding+test loops inside warm persistent sessions (`disable_multi_agent=true` enforced so DSH never spawns hidden nested subagents).
-   - **DSH `review` / `brainstorm` Role (Default `deepseek-reasoner` / `high`, `read-only`)**: Reserved for targeted hard-problem breakthroughs or independent second-opinion audits — not routine after every trivial edit.
+2. **Once-Confirmed End-to-End Orchestration**:
+   - For non-trivial tasks, align once with the user on the architecture/outline and delegation plan.
+   - Once the user confirms the plan (or explicitly requests DSH execution), execute the full pipeline (`explore` -> `code`/`write` -> `dsh_fork_review` -> targeted `dsh_steer` -> Antigravity final audit) autonomously without interrupting for routine intermediate steps.
+   - Never invoke `dsh_start` / `dsh_fork_review` unprompted without user request/approval or in unattended overnight loops. (`dsh_status` and `dsh_task_report` are 0-LLM-cost and always safe.)
 
-3. **Warm Session Reuse & User-Pinned Session Priority**:
-   - **User-Pinned Sessions Always Stay Together**: If the user created or explicitly pointed to an existing DSH `session_id`, **always reuse that exact `session_id`** rather than opening a new session.
-   - **Agent Worker Sessions (50m KV TTL / 250K Context)**: Before opening a new worker session, inspect `dsh_status` -> `reusable_sessions`. For related work in the same directory with `idle_minutes <= 50` (`reuse_warm`), pass the existing `session_id` to preserve Prompt Cache hits. If `idle_minutes > 60` (`kv_likely_expired_open_fresh`) or `last_context_tokens >= 250K` when pivoting to an unrelated topic, start a fresh session.
+3. **5-Element Spec Contract (Light-In, Light-Out)**:
+   - Every `dsh_start` brief must specify:
+     1. **Scope & Non-Scope** (what to change and what not to touch);
+     2. **Exact Anchors** (file paths, signatures, invariants, or outline + source paths);
+     3. **Objective Acceptance Criteria** (exact test/build commands or article checklist);
+     4. **Disk-First Large Outputs** (write full reports/code to disk; return only a concise summary, relying on `max_return_chars` spillover protection for safety);
+     5. **Consistent `task_id` & Warm `session_id`** (tag related turns with `task_id` for dual-side token reporting and reuse warm sessions within the 50m KV TTL).
 
-4. **Step Checkpoints vs. Hard Budget Guardrails**:
-   - When `dsh_start` / `dsh_wait` returns `status="paused_by_guard"`:
-     - **`guard_kind == "step_checkpoint"`** (`max_model_steps_by_role` / `max_tool_calls_by_role`): Inspect `recent_actions` and repo state to judge whether DSH is making genuine forward progress or looping. If progressing cleanly and budget is healthy, **autonomously continue on the same warm `session_id`**; if looping, stop and report.
-     - **`guard_kind == "hard_budget_stop"`** (24h blended token cap, 24h cost cap, heavy-turn cap, or per-turn blended token ceiling): **Hard stop** — report exact numbers to the user and never pass override flags (`allow_24h_overage`, `allow_heavy_turn`, `allow_escalated`) without explicit user approval.
+4. **Tiered Dual-Review & 2-Steer Takeover Redline**:
+   - **Low-risk tasks** (helper scripts, pure unit tests, routine docs): DSH passes verification commands -> Antigravity checks `git diff --stat` and test output.
+   - **Medium/high-risk tasks** (core logic, concurrency/state machines, low-level kernels, key reports): DSH implements & self-tests -> run `dsh_fork_review` (`read-only`, physical transcript clone) -> steer fixes via `dsh_steer` if needed -> Antigravity performs independent final review on core diffs/evidence.
+   - **2-Steer Takeover Redline**: On `step_checkpoint`, inspect `recent_actions` and repo state; resume autonomously if progressing cleanly, or `dsh_steer` if drifting. If the same issue fails to converge after **2 `dsh_steer` corrections**, Antigravity takes over directly to fix the root cause before delegating remaining tests/cleanup back to DSH.
 
-5. **Dynamic Backoff Waiting & Long-Context Hygiene**:
-   - Always call `dsh_wait(session_id=...)` **omitting `wait_seconds`** so the bridge uses its adaptive window (`120s -> 180s -> 240s -> 300s`) and wakes instantaneously on completion or guardrail trigger.
-   - Let the built-in local Python auto-compact watchdog compress idle `>= 200K` sessions at `40–52 min` while KV cache is still warm (0 LLM orchestration cost).
-   - If `dsh_status` returns `fleet_monitor.enabled == true`, use its cached NPU/GPU summary instead of spamming raw SSH `npu-smi` / `nvidia-smi` polls.
+5. **Budget Circuit Breakers, Adaptive Wait & Dual-Side Token Telemetry**:
+   - Never pass `allow_24h_overage`, `allow_heavy_turn`, or `allow_escalated` when `hard_budget_stop` triggers without explicit user approval.
+   - Always call `dsh_wait(session_id=...)` omitting `wait_seconds` for adaptive backoff (`120s -> 180s -> 240s -> 300s`) with instant wakeup.
+   - Call `dsh_task_report(task_id=...)` (0 LLM cost) when reporting final task cost/efficiency to show exact Antigravity vs. DSH blended & total token consumption.

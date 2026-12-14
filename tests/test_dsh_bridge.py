@@ -73,6 +73,12 @@ elif behavior == "huge_tokens":
     emit({"type": "status", "phase": "step_end", "turn": 1, "step": 1, "usage": {"inputTokens": 600000, "outputTokens": 5000, "cacheReadTokens": 0, "cacheWriteTokens": 0, "totalTokens": 605000}})
     time.sleep(0.3)
     emit({"type": "final", "sessionId": session_id, "reason": {"kind": "completed"}, "text": "HUGE"})
+elif behavior == "long_output":
+    big_text = "BEGIN_" + ("A" * 1200) + "_END"
+    emit({"type": "status", "phase": "step_start", "turn": 1, "step": 1})
+    emit({"type": "text", "text": big_text})
+    emit({"type": "status", "phase": "step_end", "turn": 1, "step": 1, "usage": {"inputTokens": 120, "outputTokens": 300, "cacheReadTokens": 1000, "cacheWriteTokens": 0, "totalTokens": 1420}})
+    emit({"type": "final", "sessionId": session_id, "reason": {"kind": "completed"}, "text": big_text})
 elif behavior == "hang_until_killed":
     emit({"type": "status", "phase": "step_start", "turn": 1, "step": 1})
     time.sleep(30)
@@ -109,7 +115,9 @@ class TestDSHBridge(unittest.TestCase):
             "provider": "deepseek-account",
             "dsh_home": str(self.dsh_home),
             "roles": {
+                "explore": {"model": "deepseek-flash", "effort": "medium", "sandbox": "read-only"},
                 "code": {"model": "deepseek-flash", "effort": "medium", "sandbox": "workspace-write"},
+                "write": {"model": "deepseek-flash", "effort": "medium", "sandbox": "workspace-write"},
                 "review": {"model": "deepseek-reasoner", "effort": "high", "sandbox": "read-only"},
                 "brainstorm": {"model": "deepseek-reasoner", "effort": "high", "sandbox": "read-only"},
             },
@@ -117,11 +125,12 @@ class TestDSHBridge(unittest.TestCase):
                 "max_24h_blended_tokens": 5_000_000,
                 "max_24h_cost_usd": 0.0,
                 "max_turn_blended_tokens": 500_000,
-                "max_tool_calls_by_role": {"code": 300, "review": 200, "brainstorm": 200},
-                "max_model_steps_by_role": {"code": 200, "review": 120, "brainstorm": 120},
+                "max_tool_calls_by_role": {"explore": 250, "code": 300, "write": 200, "review": 200, "brainstorm": 200},
+                "max_model_steps_by_role": {"explore": 150, "code": 200, "write": 150, "review": 120, "brainstorm": 120},
                 "max_heavy_turns_24h": 5,
                 "max_escalated_24h": 3,
             },
+            "output": {"max_return_chars": 4000, "full_output_dir": ""},
             "auto_compact": {"enabled": False},
             "fleet_monitor": {"enabled": False, "url": "http://127.0.0.1:8788"},
             "disable_multi_agent": True,
@@ -355,7 +364,10 @@ class TestDSHBridge(unittest.TestCase):
             tools_resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             assert tools_resp is not None
             names = [t["name"] for t in tools_resp["result"]["tools"]]
-            self.assertEqual(names, ["dsh_status", "dsh_start", "dsh_wait", "dsh_steer", "dsh_fork_review", "dsh_interrupt", "dsh_close"])
+            self.assertEqual(
+                names,
+                ["dsh_status", "dsh_start", "dsh_wait", "dsh_steer", "dsh_fork_review", "dsh_interrupt", "dsh_close", "dsh_task_report"],
+            )
 
             status_resp = server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dsh_status", "arguments": {}}})
             assert status_resp is not None
@@ -379,6 +391,88 @@ class TestDSHBridge(unittest.TestCase):
         self.assertTrue((dest / "mcp_config.json").is_file())
         self.assertTrue((dest / "dsh_bridge.config.json").is_file())
         self.assertTrue((dest / "fleet_hosts.json").is_file())
+
+    def test_explore_write_roles_and_output_spillover_truncation(self) -> None:
+        self._write_config({"output": {"max_return_chars": 200, "full_output_dir": str(self.tmp_dir / "spill")}})
+        bridge = self._make_bridge()
+        try:
+            with mock.patch.dict(os.environ, {"DSH_HOME": str(self.dsh_home)}, clear=False):
+                exp = bridge.tool_start({"prompt": "explore", "role": "explore", "cwd": str(self.workdir), "task_id": "t-roles"})
+                self.assertEqual(exp["status"], "completed")
+                self.assertEqual(json.loads(exp["final_text"])["perm"], "read-only")
+
+            with mock.patch.dict(os.environ, {"FAKE_DSH_BEHAVIOR": "long_output", "DSH_HOME": str(self.dsh_home)}, clear=False):
+                wr = bridge.tool_start({"prompt": "write doc", "role": "write", "cwd": str(self.workdir), "task_id": "t-roles"})
+            self.assertEqual(wr["status"], "completed")
+            self.assertTrue(wr.get("final_text_truncated"))
+            self.assertTrue(wr["final_text"].startswith("BEGIN_"))
+            self.assertTrue(wr["final_text"].endswith("_END"))
+            full_path = Path(wr["full_output_path"])
+            self.assertTrue(full_path.is_file())
+            self.assertGreater(len(full_path.read_text(encoding="utf-8")), 1200)
+        finally:
+            bridge.shutdown()
+
+    def test_dual_side_task_report_and_cli(self) -> None:
+        agy_dir = self.tmp_dir / "agy_app_data"
+        cid = "conv-test-1234"
+        tpath = agy_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+
+        now = mod.utc_now()
+        t_outside = mod.utc_iso(now - datetime.timedelta(hours=3))
+        t_in = mod.utc_iso(now)
+        rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 100, "created_at": t_outside},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 900, "output_tokens": 50, "created_at": t_in},
+            {"step_index": 3, "type": "USER_INPUT", "content": "hi", "created_at": t_in},
+        ]
+        tpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        self._write_config({"antigravity_app_data_dir": str(agy_dir)})
+        bridge = self._make_bridge()
+        try:
+            with mock.patch.dict(os.environ, {"DSH_HOME": str(self.dsh_home)}, clear=False):
+                # Same conversation has two different task_ids so auto scope selects task_window
+                bridge.tool_start({"prompt": "other", "cwd": str(self.workdir), "task_id": "t-other", "conversation_id": cid})
+                bridge.tool_start({"prompt": "target", "cwd": str(self.workdir), "task_id": "t-main", "conversation_id": cid})
+
+            rep = bridge.tool_task_report({"task_id": "t-main", "conversation_id": cid})
+            self.assertEqual(rep["comparison"]["scope_used"], "task_window")
+            self.assertEqual(rep["antigravity"]["steps"], 1)
+            self.assertEqual(rep["antigravity"]["blended_tokens"], 150)
+            self.assertEqual(rep["dsh"]["turns"], 1)
+            self.assertEqual(rep["dsh"]["blended_tokens"], 242)
+            self.assertEqual(rep["comparison"]["blended_ratio_agy_to_dsh"], "1 : 1.61")
+
+            rep_full = bridge.tool_task_report({"task_id": "t-main", "conversation_id": cid, "scope": "conversation"})
+            self.assertEqual(rep_full["antigravity"]["steps"], 2)
+            self.assertEqual(rep_full["antigravity"]["blended_tokens"], 750)
+        finally:
+            bridge.shutdown()
+
+        import subprocess
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "task_report.py"),
+                "--task-id",
+                "t-main",
+                "--conversation-id",
+                cid,
+                "--config",
+                str(self.config_path),
+                "--ledger",
+                str(self.ledger_path),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cli_json = json.loads(proc.stdout)
+        self.assertEqual(cli_json["dsh"]["blended_tokens"], 242)
 
 
 if __name__ == "__main__":

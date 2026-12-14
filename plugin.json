@@ -1,8 +1,8 @@
 {
   "name": "dsh-bridge",
   "displayName": "DSH Bridge",
-  "version": "0.1.0",
-  "description": "Budget-guarded local MCP bridge connecting Gemini / Antigravity to DeepSeek Harness (dsh headless): warm persistent sessions, 24h token & cost circuit breakers, step checkpoints, mid-turn steering, forked read-only review, and pre-expiration warm auto-compact.",
+  "version": "0.2.0",
+  "description": "Quality-first MCP bridge connecting Gemini / Antigravity to DeepSeek Harness (dsh headless): explore/code/write/review roles, warm session reuse, spillover output truncation, budget guardrails, and dual-side task token reporting.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "MicroLao-929",
@@ -14,8 +14,8 @@
     "url": "https://github.com/MicroLao-929/DSH-Bridge"
   },
   "suggestedPrompts": [
-    "Check my DSH session cache, 24h usage, and active bridge config with dsh_status",
-    "Help me customize dsh-bridge models and budget guardrails",
-    "Use DSH to implement this module while you plan and audit the diff"
+    "Check DSH warm sessions, 24h usage, and active config with dsh_status",
+    "Delegate exploration/coding/writing to DSH and show dual-side tokens via dsh_task_report",
+    "Customize dsh-bridge roles, output truncation, and budget guardrails"
   ]
 }

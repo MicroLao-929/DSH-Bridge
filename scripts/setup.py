@@ -48,9 +48,23 @@ def _detect_dsh() -> Tuple[List[str], Optional[str]]:
     return cmd, version
 
 
+def _resolve_python_executable() -> str:
+    cur = sys.executable
+    if cur and "WindowsApps" not in cur:
+        return cur
+    for cand in ("python3", "python"):
+        found = shutil.which(cand)
+        if found and "WindowsApps" not in found:
+            return found
+    dsh_py = Path.home() / ".dsh" / "dsh-runtimes" / "dsh-primary-runtime" / "dependencies" / "python" / "python.exe"
+    if dsh_py.is_file():
+        return str(dsh_py)
+    return cur or ("python" if os.name == "nt" else "python3")
+
+
 def _build_mcp_entry(target_dir: Path, dsh_cmd: List[str]) -> Dict[str, Any]:
     server_script = str((target_dir / "server" / "dsh_bridge_mcp.py").resolve())
-    py_exe = sys.executable or ("python" if os.name == "nt" else "python3")
+    py_exe = _resolve_python_executable()
     env: Dict[str, str] = {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
@@ -104,7 +118,7 @@ def _write_fleet_launcher(dest_dir: Path, port: int) -> None:
     if not hosts_file.is_file() and example_file.is_file():
         shutil.copy2(example_file, hosts_file)
 
-    py_exe = sys.executable or ("python" if os.name == "nt" else "python3")
+    py_exe = _resolve_python_executable()
     script_path = dest_dir / "scripts" / "fleet_monitor_server.py"
     if os.name == "nt":
         launcher = dest_dir / "start_fleet_monitor.cmd"
@@ -153,11 +167,9 @@ def install_bridge(
 
     mcp_entry = _build_mcp_entry(dest_dir, dsh_cmd)
     if target in ("antigravity-global", "antigravity-workspace", "in-place"):
+        # Antigravity plugins auto-load <plugin_dir>/mcp_config.json without duplicating global mcp_config.json.
         mcp_json = dest_dir / "mcp_config.json"
         _merge_json_mcp_server(mcp_json, mcp_entry)
-        if target == "antigravity-global":
-            global_mcp = Path.home() / ".gemini" / "config" / "mcp_config.json"
-            _merge_json_mcp_server(global_mcp, mcp_entry)
     elif target == "gemini-cli":
         settings_json = Path.home() / ".gemini" / "settings.json"
         _merge_json_mcp_server(settings_json, mcp_entry)

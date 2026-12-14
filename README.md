@@ -5,7 +5,7 @@
 <h1 align="center">DSH-Bridge</h1>
 
 <p align="center">
-  <strong>Budget-guarded local MCP bridge connecting Gemini (Antigravity &amp; Gemini CLI) to DeepSeek Harness (<code>dsh headless</code>).</strong>
+  <strong>Quality-first, budget-guarded local MCP bridge connecting Gemini (Antigravity &amp; Gemini CLI) to DeepSeek Harness (<code>dsh headless</code>).</strong>
 </p>
 
 <p align="center">
@@ -16,19 +16,16 @@
 
 ## Why `DSH-Bridge`?
 
-Pairing **Gemini** (long-context architecture planning, diff auditing, and user communication) with **DeepSeek Harness (`dsh`)** (fast multi-file execution, DeepSeek-Flash/Reasoner coding & self-fixing loops) becomes vastly cheaper, safer, and controllable when wired through a dedicated MCP bridge instead of ad-hoc CLI calls:
+`DSH-Bridge` lets **Antigravity** act as architect, contract designer, and final auditor while offloading as much verifiable execution work (`explore`, `code`, `write`, `review`, `brainstorm`) as possible to **DeepSeek Harness (`dsh`)** without sacrificing quality or context hygiene:
 
-- **Automatic Headless Auth & Multi-Agent Isolation (`--patch`)**: `dsh --profile headless` disables `credentials`, `authorization`, and `deepseek-account` by default, and ships nested `subagent` / `agent-team` plugins. `DSH-Bridge` injects a per-turn temporary Cordis `--patch` YAML that unlocks your signed-in desktop `deepseek-account` (or `deepseek-official` API key) and disables nested subagents (`disable_multi_agent: true`) so token usage stays predictable.
-- **Warm Persistent Sessions (Prompt Cache Preservation)**: Tracks `session_id` in a local JSONL ledger and surfaces `reusable_sessions` via `dsh_status` (0 tokens) with 50-minute KV TTL & 250K context recommendations, resuming warm sessions with `--session-id` instead of cold-starting every turn.
-- **Pre-Flight + Mid-Turn Budget Circuit Breakers**:
-  - Tracks 24h blended tokens (accurately normalizing DSH's exclusive `inputTokens` + `cacheReadTokens` schema), estimated USD cost, heavy turns (`>= 200K`), and escalated `code` turns.
-  - Enforces per-turn blended-token ceilings (`hard_budget_stop`) and terminates runaway processes cleanly while preserving `session_id`.
-- **Step Checkpoints vs. Hard Budget Stops**: Distinguishes anti-loop `step_checkpoint` pauses (`max_model_steps_by_role`, `max_tool_calls_by_role` — where Gemini inspects `recent_actions` and resumes autonomously if progressing) from `hard_budget_stop` pauses (which require explicit user approval).
-- **Dynamic Backoff `dsh_wait` & Mid-Turn `dsh_steer`**: Escalates wait windows (`120s -> 180s -> 240s -> 300s`) while waking instantaneously on completion or guardrail triggers, and supports `dsh_steer` to redirect a running session without losing context.
-- **Read-Only Forked Review (`dsh_fork_review`)**: Physically clones the parent session's `events.jsonl` under a fresh `session_id` and runs in strict `read-only` mode without mutating the parent coding transcript (with automatic summary fallback if the file cannot be located).
-- **Pre-Expiration Warm Auto-Compact Watchdog (0 LLM Orchestration Cost)**: Pure-Python timer automatically runs `/compact` in `read-only` mode when a large session (`>= 200K` context) sits idle for `40–52 min` while KV cache is still warm, skipping once past `52 min`.
-- **Optional 0-Token Fleet Monitor (`npu-top` / GPU Cache)**: Integrates with `npu-top` or the bundled zero-dependency [`scripts/fleet_monitor_server.py`](scripts/fleet_monitor_server.py) (`127.0.0.1:8788/api/agent/servers`, bypassing `HTTP_PROXY`) so agents read Ascend NPU / NVIDIA GPU status at 0 token cost.
-- **Zero Dependencies & Cross-Platform**: Python 3.10+ stdlib only. Works on **Windows** (with Win32 Job Object `KILL_ON_JOB_CLOSE` + direct `dsh.cmd` Electron shim unwrapping), **macOS**, and **Linux**.
+- **Automatic Headless Auth & Multi-Agent Isolation (`--patch`)**: Injects a per-turn temporary Cordis `--patch` YAML unlocking your signed-in desktop `deepseek-account` (or `deepseek-official` API key) and disabling nested `subagent` / `agent-team` plugins (`disable_multi_agent: true`).
+- **5 Specialized Roles (`explore`, `code`, `write`, `review`, `brainstorm`)**: Route read-only codebase surveys (`explore`), multi-file coding & test loops (`code`), disk-first long-form writing (`write`), and `deepseek-reasoner` audits/root-cause analysis (`review` / `brainstorm`) cleanly.
+- **Anti-Bloat Output Spillover (`max_return_chars`)**: Oversized DSH outputs automatically spill to disk (`full_output_path`) while returning a bounded head+tail summary (`final_text_truncated: true`) so DSH never floods Antigravity's context window.
+- **Dual-Side Per-Task Token Telemetry (`dsh_task_report` + `scripts/task_report.py`)**: Reads Antigravity's native `transcript.jsonl` (`input_tokens`, `cache_read_tokens`, `output_tokens`) alongside DSH's `.dsh_bridge_ledger.jsonl` at **0 LLM orchestration cost** to report exact per-task / per-conversation token ratios and DSH offload share.
+- **Warm Persistent Sessions + Pre-Expiration Warm Auto-Compact**: Reuses `session_id` within the 50-minute KV TTL and runs `/compact` in `read-only` mode when `>= 200K` context sits idle for `40–52 min`.
+- **Step Checkpoints vs. Hard Budget Circuit Breakers**: Distinguishes anti-loop `step_checkpoint` pauses from `hard_budget_stop` limits (24h blended tokens, optional USD cap, per-turn token cap, heavy/escalated turn caps).
+- **Dynamic Backoff `dsh_wait`, Mid-Turn `dsh_steer`, & Physical `dsh_fork_review`**: Escalates wait windows (`120s -> 180s -> 240s -> 300s`) with instant wakeup, supports mid-turn steering, and physically clones `events.jsonl` for strictly `read-only` forked review.
+- **Optional 0-Token Fleet Monitor (`npu-top` / GPU Cache)**: Integrates with `npu-top` or [`scripts/fleet_monitor_server.py`](scripts/fleet_monitor_server.py) (`127.0.0.1:8788`, bypassing `HTTP_PROXY`).
 
 ---
 
@@ -39,45 +36,37 @@ git clone https://github.com/MicroLao-929/DSH-Bridge.git
 cd DSH-Bridge
 ```
 
-Install into **Antigravity (Global Plugin)** or **Gemini CLI**:
-
-- **Windows (PowerShell)**:
-  ```powershell
-  .\install.ps1 -Target antigravity-global -Yes
-  ```
-- **macOS / Linux**:
-  ```bash
-  ./install.sh --target antigravity-global --yes
-  ```
-- **With 0-token NPU/GPU Fleet Monitor**:
-  ```bash
-  python3 scripts/setup.py --yes --target antigravity-global --enable-fleet-monitor
-  ```
+- **Windows (PowerShell)**: `.\install.ps1 -Target antigravity-global -Yes`
+- **macOS / Linux**: `./install.sh --target antigravity-global --yes`
+- **With 0-token NPU/GPU Fleet Monitor**: `python3 scripts/setup.py --yes --target antigravity-global --enable-fleet-monitor`
 
 ---
 
-## Exposed MCP Tools
+## Exposed MCP Tools (8 Tools)
 
 | Tool | Cost | Description |
 | :--- | :--- | :--- |
 | `dsh_status` | **0 tokens** | 24h usage summary, active config, active turns, `reusable_sessions` KV TTL hints, and optional `fleet_monitor`. |
-| `dsh_start` | DSH turn | Start or resume a warm persistent session (`code` / `review` / `brainstorm`) with `--patch` isolation and circuit breakers. |
+| `dsh_start` | DSH turn | Start or resume a warm persistent session (`explore` / `code` / `write` / `review` / `brainstorm`) with optional `task_id`. |
 | `dsh_wait` | 0 tokens | Wait on an active turn with adaptive backoff (`120s -> 180s -> 240s -> 300s`); wakes instantaneously on events. |
 | `dsh_steer` | DSH turn | Interrupt (if running) and resume the same `session_id` with mid-turn steering instructions. |
-| `dsh_fork_review` | DSH turn | Fork an existing session into a strictly `read-only` review session without polluting the parent transcript. |
+| `dsh_fork_review` | DSH turn | Clone an existing session into a strictly `read-only` review session without polluting the parent transcript. |
 | `dsh_interrupt` | 0 tokens | Idempotently interrupt an active turn while keeping the persisted `session_id`. |
 | `dsh_close` | 0 tokens | Stop tracking and retire a session from the reusable pool. |
+| `dsh_task_report` | **0 LLM cost** | Exact dual-side token comparison (Antigravity `transcript.jsonl` vs DSH ledger) by `task_id` or `conversation_id`. |
+
+You can also inspect dual-side tokens directly from the terminal with **0 tokens**:
+
+```bash
+python3 scripts/task_report.py --task-id feat-auth-refactor
+```
 
 ---
 
-## Testing
-
-Run the full 0-token offline test suite:
+## Testing & License
 
 ```bash
 python3 tests/test_dsh_bridge.py -v
 ```
 
-## License
-
-[MIT](LICENSE)
+Licensed under [MIT](LICENSE).
