@@ -1,0 +1,21 @@
+{
+  "name": "dsh-bridge",
+  "displayName": "DSH Bridge",
+  "version": "0.1.0",
+  "description": "Budget-guarded local MCP bridge connecting Gemini / Antigravity to DeepSeek Harness (dsh headless): warm persistent sessions, 24h token & cost circuit breakers, step checkpoints, mid-turn steering, forked read-only review, and pre-expiration warm auto-compact.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "MicroLao-929",
+    "url": "https://github.com/MicroLao-929"
+  },
+  "homepage": "https://github.com/MicroLao-929/DSH-Bridge",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MicroLao-929/DSH-Bridge"
+  },
+  "suggestedPrompts": [
+    "Check my DSH session cache, 24h usage, and active bridge config with dsh_status",
+    "Help me customize dsh-bridge models and budget guardrails",
+    "Use DSH to implement this module while you plan and audit the diff"
+  ]
+}

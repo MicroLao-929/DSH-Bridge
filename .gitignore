@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.dsh_bridge_ledger.jsonl
+dsh_bridge.config.json
+fleet_hosts.json
+start_fleet_monitor.sh
+start_fleet_monitor.cmd
+.venv/
+.pytest_cache/
+.DS_Store
+Thumbs.db

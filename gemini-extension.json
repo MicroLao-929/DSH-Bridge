@@ -1,0 +1,20 @@
+{
+  "name": "dsh-bridge",
+  "version": "0.1.0",
+  "description": "Budget-guarded local MCP bridge connecting Gemini CLI / Antigravity to DeepSeek Harness (dsh headless).",
+  "mcpServers": {
+    "dsh-bridge": {
+      "command": "python3",
+      "args": [
+        "-u",
+        "server/dsh_bridge_mcp.py"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1"
+      }
+    }
+  },
+  "contextFileName": "rules/AGENTS.md"
+}

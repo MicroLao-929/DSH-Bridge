@@ -1,0 +1,17 @@
+{
+  "_comment": "Copy to fleet_hosts.json to enable the bundled 0-token fleet_monitor_server.py daemon.",
+  "port": 8788,
+  "poll_interval_seconds": 15,
+  "hosts": [
+    {
+      "name": "npu-node-1",
+      "type": "ascend-npu",
+      "ssh": "root@192.168.1.10"
+    },
+    {
+      "name": "gpu-node-1",
+      "type": "nvidia-gpu",
+      "ssh": "user@192.168.1.20"
+    }
+  ]
+}

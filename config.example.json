@@ -1,0 +1,52 @@
+{
+  "_comment": "Copy to dsh_bridge.config.json (or run `python scripts/setup.py`) to customize. provider='auto' inspects ~/.dsh/profiles/desktop/cordis.patch.yml (falls back to deepseek-account if signed in or deepseek-official).",
+  "provider": "auto",
+  "dsh_home": "",
+  "roles": {
+    "code": {
+      "model": "deepseek-flash",
+      "effort": "medium",
+      "sandbox": "workspace-write"
+    },
+    "review": {
+      "model": "deepseek-reasoner",
+      "effort": "high",
+      "sandbox": "read-only"
+    },
+    "brainstorm": {
+      "model": "deepseek-reasoner",
+      "effort": "high",
+      "sandbox": "read-only"
+    }
+  },
+  "limits": {
+    "max_24h_blended_tokens": 5000000,
+    "max_24h_cost_usd": 0.0,
+    "max_turn_blended_tokens": 500000,
+    "max_tool_calls_by_role": {
+      "code": 300,
+      "review": 200,
+      "brainstorm": 200
+    },
+    "max_model_steps_by_role": {
+      "code": 200,
+      "review": 120,
+      "brainstorm": 120
+    },
+    "max_heavy_turns_24h": 5,
+    "max_escalated_24h": 3
+  },
+  "auto_compact": {
+    "enabled": true,
+    "idle_minutes": 40.0,
+    "max_idle_minutes": 52.0,
+    "min_context_tokens": 200000,
+    "poll_seconds": 60.0
+  },
+  "fleet_monitor": {
+    "enabled": false,
+    "type": "npu-top",
+    "url": "http://127.0.0.1:8788"
+  },
+  "disable_multi_agent": true
+}
