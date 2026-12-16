@@ -18,7 +18,9 @@
 
 本插件采用 **Quality-First Max-Offload（按可验证性与决策风险分工）** 策略：凡是能定义清楚接口契约与客观验收标准的任务，全部在保障质量的前提下交给 **DSH** 闭环完成；架构设计、需求澄清、关键不变量与最终验收由 **Antigravity** 把关：
 
-- **自动 `--patch` 鉴权与防嵌套套娃**：每轮动态生成临时 Cordis `--patch` YAML，自动解锁桌面端 `deepseek-account`（或 `deepseek-official`），并默认禁用 DSH 内部 `subagent` / `agent-team`。
+- **自动 `--patch` 鉴权、会话物理隔离与防嵌套套娃**：每轮动态生成临时 Cordis `--patch` YAML，自动解锁桌面端 `deepseek-account`（或 `deepseek-official` / 私有 OpenAI 兼容 `custom_provider`），默认将桥接会话单独落盘隔离（`sessions.isolate: true`，**绝不污染 DSH 桌面端侧边栏**，支持只读分叉自动清理、`dsh_close` 清理及 7 天过期自动回收），并默认禁用 DSH 内部 `subagent` / `agent-team`。
+- **回传凭证脱敏（`security.sanitize_outputs`）**：在 DSH 返回结果、落盘文件及报错信息进入主控上下文前，自动剔除或掩码 API Key、`Bearer` 请求头、JWT、私钥块与带签名 URL。
+- **零开销健康诊断（`doctor`）**：`dsh_status` 与 `python3 scripts/setup.py --doctor` 可 0 Token 检查 CLI、鉴权、隔离会话目录及遥测日志路径。
 - **5 类角色预设（`explore` / `code` / `write` / `review` / `brainstorm`）**：覆盖只读大仓调研、功能编码与自修测试、长文档/报告落盘写作，以及 `deepseek-reasoner` 独立初审与深度排障。
 - **防回灌截断保护（`max_return_chars`）**：当 DSH 返回内容过长时自动落盘保存完整文件（`full_output_path`），只向 Antigravity 回传头尾摘要（`final_text_truncated: true`），防止主控上下文被撑爆。
 - **反重力 vs DSH 双边精确 Token 统计（`dsh_task_report` + `scripts/task_report.py`）**：零额外大模型开销，直接读取 Antigravity 原生 `transcript.jsonl` 与 DSH 本地账本 `.dsh_bridge_ledger.jsonl`，按 `task_id` 或会话输出双边未命中/缓存/输出对比与 DSH 分担占比。
@@ -52,7 +54,7 @@ cd DSH-Bridge
 | `dsh_steer` | DSH 轮次 | 中断（若运行中）并在同一 `session_id` 注入纠偏指令续跑。 |
 | `dsh_fork_review` | DSH 轮次 | 物理克隆会话为只读审查线程，绝不污染原开发记录。 |
 | `dsh_interrupt` | 0 tokens | 幂等中断当前轮次并保留 `session_id`。 |
-| `dsh_close` | 0 tokens | 结束追踪并从可复用会话池移除。 |
+| `dsh_close` | 0 tokens | 结束追踪、从复用池移除并清理隔离会话磁盘文件。 |
 | `dsh_task_report` | **0 LLM 成本** | 按 `task_id` 或 `conversation_id` 输出 Antigravity 与 DSH 的真实 Token 消耗对比报表。 |
 
 也可以在终端直接 **0 Token** 查看报表：

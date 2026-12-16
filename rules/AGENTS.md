@@ -8,6 +8,7 @@
      - `write` (`deepseek-flash`, `workspace-write`): Long technical articles, reports, and presentation drafts written directly to disk files from Antigravity's outline & data rules.
      - `review` / `brainstorm` (`deepseek-reasoner`, `read-only`): Independent first-pass defect audits (`dsh_fork_review`) and deep root-cause breakthroughs.
    - Nested DSH subagents stay off (`disable_multi_agent=true`) so execution remains transparent and bounded.
+   - Bridge sessions run in an isolated persistence directory (`sessions.isolate=true`) with automatic fork cleanup and output credential sanitization (`security.sanitize_outputs=true`) so DSH Desktop stays uncluttered and secrets never leak into Antigravity context.
 
 2. **Once-Confirmed End-to-End Orchestration**:
    - For non-trivial tasks, align once with the user on the architecture/outline and delegation plan.

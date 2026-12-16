@@ -23,7 +23,7 @@ import setup as setup_mod  # noqa: E402
 
 
 FAKE_DSH_SCRIPT = r'''
-import json, os, sys, time
+import json, os, re, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -39,8 +39,15 @@ session_id = get_opt("--session-id") or "session-fake-0001"
 perm_mode = get_opt("--permission-mode", "workspace-write")
 prompt = sys.stdin.read() if args and args[-1] == "-" else args[-1]
 
-dsh_home = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))
-sess_dir = dsh_home / "sessions" / "fake-proj" / session_id
+patch_text = Path(patch_path).read_text(encoding="utf-8") if patch_path and Path(patch_path).is_file() else ""
+m_root = re.search(r"id:\s*session-persistence-jsonl\s*\n\s*config:\s*\n\s*root:\s*(.+)", patch_text)
+if m_root:
+    sessions_root = Path(json.loads(m_root.group(1).strip()))
+else:
+    dsh_home = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))
+    sessions_root = dsh_home / "sessions"
+
+sess_dir = sessions_root / "fake-proj" / session_id
 sess_dir.mkdir(parents=True, exist_ok=True)
 events_file = sess_dir / "events.jsonl"
 with events_file.open("a", encoding="utf-8") as fh:
@@ -79,6 +86,18 @@ elif behavior == "long_output":
     emit({"type": "text", "text": big_text})
     emit({"type": "status", "phase": "step_end", "turn": 1, "step": 1, "usage": {"inputTokens": 120, "outputTokens": 300, "cacheReadTokens": 1000, "cacheWriteTokens": 0, "totalTokens": 1420}})
     emit({"type": "final", "sessionId": session_id, "reason": {"kind": "completed"}, "text": big_text})
+elif behavior == "secret_leak":
+    leaked = (
+        "Normal line https://github.com/MicroLao-929/DSH-Bridge\n"
+        "Authorization: Bearer super_secret_token_123456\n"
+        "Signed: https://example.com/obj?X-Amz-Signature=deadbeef12345\n"
+        "JWT: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345\n"
+        "Done cleanly."
+    )
+    emit({"type": "status", "phase": "step_start", "turn": 1, "step": 1})
+    emit({"type": "text", "text": leaked})
+    emit({"type": "status", "phase": "step_end", "turn": 1, "step": 1, "usage": {"inputTokens": 40, "outputTokens": 20, "cacheReadTokens": 0, "cacheWriteTokens": 0, "totalTokens": 60}})
+    emit({"type": "final", "sessionId": session_id, "reason": {"kind": "completed"}, "text": leaked})
 elif behavior == "hang_until_killed":
     emit({"type": "status", "phase": "step_start", "turn": 1, "step": 1})
     time.sleep(30)
@@ -473,6 +492,99 @@ class TestDSHBridge(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         cli_json = json.loads(proc.stdout)
         self.assertEqual(cli_json["dsh"]["blended_tokens"], 242)
+
+    def test_session_isolation_cleanup_and_ttl_pruning(self) -> None:
+        iso_dir = self.tmp_dir / "isolated_sessions"
+        self._write_config({"sessions": {"isolate": True, "dir": str(iso_dir), "retention_days": 7, "delete_on_close": True, "auto_cleanup_fork_review": True}})
+        bridge = self._make_bridge()
+        try:
+            with mock.patch.dict(os.environ, {"DSH_HOME": str(self.dsh_home)}, clear=False):
+                res = bridge.tool_start({"prompt": "work", "cwd": str(self.workdir)})
+            sid = res["session_id"]
+            # Written strictly to isolated dir, never into dsh_home/sessions
+            self.assertTrue((iso_dir / "fake-proj" / sid / "events.jsonl").is_file())
+            self.assertFalse((self.dsh_home / "sessions" / "fake-proj" / sid).exists())
+
+            # Forked review cleans up its temporary physical clone automatically
+            with mock.patch.dict(os.environ, {"DSH_HOME": str(self.dsh_home)}, clear=False):
+                forked = bridge.tool_fork_review({"session_id": sid, "prompt": "audit", "cwd": str(self.workdir)})
+            self.assertEqual(forked["fork_mode"], "physical_clone")
+            self.assertFalse((iso_dir / "fake-proj" / forked["session_id"]).exists())
+
+            # Closing parent deletes its isolated session files
+            closed = bridge.tool_close({"session_id": sid})
+            self.assertTrue(closed["files_deleted"])
+            self.assertFalse((iso_dir / "fake-proj" / sid).exists())
+
+            # Safety guard refuses to delete anything inside dsh_home/sessions
+            non_iso = self.dsh_home / "sessions" / "fake-proj" / "session-desktop-keep"
+            non_iso.mkdir(parents=True, exist_ok=True)
+            (non_iso / "events.jsonl").write_text("{}\n", encoding="utf-8")
+            self.assertFalse(bridge._delete_isolated_session_files("session-desktop-keep"))
+            self.assertTrue((non_iso / "events.jsonl").is_file())
+
+            # TTL pruning deletes expired isolated sessions and preserves fresh ones
+            old_dir = iso_dir / "slug-a" / "session-old"
+            fresh_dir = iso_dir / "slug-a" / "session-fresh"
+            old_dir.mkdir(parents=True, exist_ok=True)
+            fresh_dir.mkdir(parents=True, exist_ok=True)
+            old_ev = old_dir / "events.jsonl"
+            fresh_ev = fresh_dir / "events.jsonl"
+            old_ev.write_text("{}\n", encoding="utf-8")
+            fresh_ev.write_text("{}\n", encoding="utf-8")
+            old_ts = (mod.utc_now() - datetime.timedelta(days=10)).timestamp()
+            os.utime(old_ev, (old_ts, old_ts))
+            pruned = bridge.prune_expired_isolated_sessions()
+            self.assertEqual(pruned, ["session-old"])
+            self.assertFalse(old_dir.exists())
+            self.assertTrue(fresh_dir.exists())
+        finally:
+            bridge.shutdown()
+
+    def test_sanitize_outputs_and_custom_provider_and_doctor(self) -> None:
+        raw = "ok https://github.com/a/b\nAuthorization: Bearer abcdef123456\napi_key=sk-1234567890abcdef"
+        cleaned = mod.sanitize_text(raw)
+        self.assertIn("https://github.com/a/b", cleaned)
+        self.assertNotIn("abcdef123456", cleaned)
+        self.assertNotIn("sk-1234567890abcdef", cleaned)
+
+        patch_yaml = mod.build_runtime_patch_yaml(
+            "deepseek-account",
+            "local-v4",
+            disable_multi_agent=True,
+            sessions_root=Path("/tmp/dsh-iso"),
+            custom_provider={"enabled": True, "name": "local-vllm", "base_url": "http://127.0.0.1:8000/v1", "api_key_env": "MY_KEY"},
+        )
+        self.assertIn("id: llm-pi-ai", patch_yaml)
+        self.assertIn("local-vllm", patch_yaml)
+        self.assertIn("id: session-persistence-jsonl", patch_yaml)
+        self.assertIn("/tmp/dsh-iso", patch_yaml)
+
+        bridge = self._make_bridge()
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_DSH_BEHAVIOR": "secret_leak", "DSH_HOME": str(self.dsh_home)}, clear=False):
+                res = bridge.tool_start({"prompt": "leak", "cwd": str(self.workdir)})
+            self.assertEqual(res["status"], "completed")
+            self.assertNotIn("super_secret_token_123456", res["final_text"])
+            self.assertNotIn("deadbeef12345", res["final_text"])
+            self.assertNotIn("signature12345", res["final_text"])
+            self.assertIn("https://github.com/MicroLao-929/DSH-Bridge", res["final_text"])
+
+            st = bridge.tool_status()
+            self.assertTrue(st["doctor"]["ok"])
+        finally:
+            bridge.shutdown()
+
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "setup.py"), "--doctor"],
+            env={**os.environ, "DSH_BRIDGE_CONFIG": str(self.config_path), "DSH_BRIDGE_CMD_JSON": json.dumps([sys.executable, str(self.fake_cli)])},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["ok"])
 
 
 if __name__ == "__main__":

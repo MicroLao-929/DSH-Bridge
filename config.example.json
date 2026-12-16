@@ -55,6 +55,25 @@
     "max_return_chars": 4000,
     "full_output_dir": ""
   },
+  "sessions": {
+    "isolate": true,
+    "dir": "",
+    "retention_days": 7,
+    "delete_on_close": true,
+    "auto_cleanup_fork_review": true
+  },
+  "security": {
+    "sanitize_outputs": true
+  },
+  "custom_provider": {
+    "enabled": false,
+    "name": "local-openai",
+    "base_url": "",
+    "api_key_env": "DSH_API_KEY",
+    "context_window": 262144,
+    "max_tokens": 32768
+  },
+  "extra_patches": [],
   "auto_compact": {
     "enabled": true,
     "idle_minutes": 40.0,

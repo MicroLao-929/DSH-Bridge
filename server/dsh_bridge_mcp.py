@@ -53,6 +53,25 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "max_return_chars": 4000,
         "full_output_dir": "",
     },
+    "sessions": {
+        "isolate": True,
+        "dir": "",
+        "retention_days": 7,
+        "delete_on_close": True,
+        "auto_cleanup_fork_review": True,
+    },
+    "security": {
+        "sanitize_outputs": True,
+    },
+    "custom_provider": {
+        "enabled": False,
+        "name": "local-openai",
+        "base_url": "",
+        "api_key_env": "DSH_API_KEY",
+        "context_window": 262144,
+        "max_tokens": 32768,
+    },
+    "extra_patches": [],
     "auto_compact": {
         "enabled": True,
         "idle_minutes": 40.0,
@@ -223,7 +242,54 @@ def load_bridge_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     cfg["disable_multi_agent"] = _parse_bool_env(
         os.environ.get("DSH_BRIDGE_DISABLE_MULTI_AGENT"), bool(cfg.get("disable_multi_agent", True))
     )
+    cfg["sessions"]["isolate"] = _parse_bool_env(
+        os.environ.get("DSH_BRIDGE_ISOLATE_SESSIONS"), bool(cfg["sessions"].get("isolate", True))
+    )
+    if os.environ.get("DSH_BRIDGE_SESSIONS_DIR"):
+        cfg["sessions"]["dir"] = os.environ["DSH_BRIDGE_SESSIONS_DIR"].strip()
+    raw_ret = os.environ.get("DSH_BRIDGE_SESSION_RETENTION_DAYS")
+    if raw_ret:
+        try:
+            cfg["sessions"]["retention_days"] = int(raw_ret)
+        except ValueError:
+            pass
+    cfg["security"]["sanitize_outputs"] = _parse_bool_env(
+        os.environ.get("DSH_BRIDGE_SANITIZE_OUTPUTS"), bool(cfg["security"].get("sanitize_outputs", True))
+    )
     return cfg
+
+
+def resolve_isolated_sessions_dir(cfg: Dict[str, Any], ledger_path: Path) -> Path:
+    raw = str((cfg.get("sessions") or {}).get("dir") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return ledger_path.parent / "dsh_sessions"
+
+
+_SECRET_LINE_RE = re.compile(
+    r"(?i)(?:authorization\s*:|bearer\s+[A-Za-z0-9._+/=-]{8,}|api[_-]?key\s*[:=]|"
+    r"password\s*[:=]|cookie\s*[:=]|(?:^|[^A-Za-z0-9_])token\s*[:=]|"
+    r"private[_ -]?key|-----BEGIN\b|\b(?:ghp|gho|github_pat)_[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9_-]{12,})"
+)
+_SIGNED_URL_RE = re.compile(
+    r"(?i)https?://[^\s\"'<>]+\?(?:[^\s\"'<>]*(?:sig|signature|token|key|auth|x-amz-)=)[^\s\"'<>]+"
+)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+
+
+def sanitize_text(text: Any) -> str:
+    """Redact credentials, signed URLs, and JWTs from DSH outputs and error messages."""
+    if text is None:
+        return ""
+    safe_lines: List[str] = []
+    for line in str(text).splitlines():
+        if _SECRET_LINE_RE.search(line):
+            safe_lines.append("[redacted-sensitive-line]")
+        else:
+            cleaned = _SIGNED_URL_RE.sub("[redacted-signed-url]", line)
+            cleaned = _JWT_RE.sub("[redacted-jwt]", cleaned)
+            safe_lines.append(cleaned)
+    return "\n".join(safe_lines)
 
 
 def resolve_dsh_home(cfg: Dict[str, Any]) -> Path:
@@ -323,10 +389,40 @@ def build_runtime_patch_yaml(
     provider: str,
     model: str,
     disable_multi_agent: bool = True,
+    sessions_root: Optional[Path] = None,
+    custom_provider: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Build a minimal Cordis --patch YAML unlocking desktop auth & disabling nested subagents."""
+    """Build a Cordis --patch YAML for auth, session isolation, custom providers, and nested-subagent safety."""
     lines: List[str] = []
-    if provider == "deepseek-account":
+    effective_provider = provider
+    cp = custom_provider or {}
+    if cp.get("enabled") and str(cp.get("base_url") or "").strip():
+        cp_name = str(cp.get("name") or "local-openai").strip()
+        effective_provider = cp_name
+        base_url = str(cp["base_url"]).strip()
+        api_key_env = str(cp.get("api_key_env") or "DSH_API_KEY").strip()
+        ctx_win = int(cp.get("context_window") or 262144)
+        max_tok = int(cp.get("max_tokens") or 32768)
+        eff_model = model or "default"
+        lines.extend(
+            [
+                "- id: llm-pi-ai",
+                "  config:",
+                "    providers:",
+                f"      {cp_name}:",
+                f"        displayName: {json.dumps(cp_name)}",
+                "        api: openai-completions",
+                f"        baseURL: {json.dumps(base_url)}",
+                f"        apiKeyEnv: {json.dumps(api_key_env)}",
+                "        models:",
+                f"          - id: {json.dumps(eff_model)}",
+                f"            name: {json.dumps(eff_model)}",
+                f"            contextWindow: {ctx_win}",
+                f"            maxTokens: {max_tok}",
+                "            input: [text]",
+            ]
+        )
+    elif provider == "deepseek-account":
         lines.extend(
             [
                 "- id: credentials",
@@ -343,16 +439,25 @@ def build_runtime_patch_yaml(
             [
                 "- id: agent-default-model",
                 "  config:",
-                f"    provider: {json.dumps(provider)}",
+                f"    provider: {json.dumps(effective_provider)}",
                 f"    model: {json.dumps(model)}",
             ]
         )
-    elif provider:
+    elif effective_provider:
         lines.extend(
             [
                 "- id: agent-default-model",
                 "  config:",
-                f"    provider: {json.dumps(provider)}",
+                f"    provider: {json.dumps(effective_provider)}",
+            ]
+        )
+
+    if sessions_root is not None:
+        lines.extend(
+            [
+                "- id: session-persistence-jsonl",
+                "  config:",
+                f"    root: {json.dumps(sessions_root.as_posix())}",
             ]
         )
 
@@ -820,6 +925,7 @@ class ActiveTurnState:
         conversation_id: Optional[str] = None,
         max_return_chars: int = 4000,
         full_output_dir: Optional[Path] = None,
+        sanitize_outputs: bool = True,
         allow_heavy_turn: bool = False,
         escalated_effort: bool = False,
         fork_mode: Optional[str] = None,
@@ -837,6 +943,7 @@ class ActiveTurnState:
         self.max_return_chars = max(0, int(max_return_chars))
         self.full_output_dir = full_output_dir
         self.full_output_path: Optional[Path] = None
+        self.sanitize_outputs = sanitize_outputs
         self.allow_heavy_turn = allow_heavy_turn
         self.escalated_effort = escalated_effort
         self.fork_mode = fork_mode
@@ -873,7 +980,7 @@ class ActiveTurnState:
         return ADAPTIVE_WAIT_SCHEDULE[idx]
 
     def record_action(self, summary: str) -> None:
-        clean = summary.strip()
+        clean = (sanitize_text(summary) if self.sanitize_outputs else summary).strip()
         if not clean:
             return
         self.recent_actions.append(clean[:200])
@@ -920,9 +1027,11 @@ class ActiveTurnState:
         if self.guard_reason:
             out["guard_reason"] = self.guard_reason
         if self.error_message:
-            out["error"] = self.error_message
+            out["error"] = sanitize_text(self.error_message) if self.sanitize_outputs else self.error_message
         if self.status != "in_progress":
             raw_text = self.final_text or "".join(self.text_chunks)
+            if self.sanitize_outputs:
+                raw_text = sanitize_text(raw_text)
             if self.max_return_chars > 0 and len(raw_text) > self.max_return_chars:
                 if self.full_output_path is None and self.full_output_dir is not None:
                     self.full_output_dir.mkdir(parents=True, exist_ok=True)
@@ -962,6 +1071,7 @@ class DSHBridge:
         self.dsh_home = resolve_dsh_home(self.cfg)
         self.antigravity_app_data_dir = resolve_antigravity_app_data_dir(self.cfg)
         self.ledger = UsageLedger(ledger_path or resolve_default_ledger_path())
+        self.isolated_sessions_dir = resolve_isolated_sessions_dir(self.cfg, self.ledger.path)
         self.base_cmd = resolve_dsh_base_cmd()
         self._lock = threading.RLock()
         self._turns: Dict[str, ActiveTurnState] = {}
@@ -1004,10 +1114,18 @@ class DSHBridge:
         add_dirs: Optional[List[str]] = None,
     ) -> Tuple[List[str], Dict[str, str], Path]:
         provider = self._effective_provider()
+        sess_cfg = self.cfg.get("sessions") or {}
+        sessions_root: Optional[Path] = None
+        if sess_cfg.get("isolate", True):
+            self.isolated_sessions_dir.mkdir(parents=True, exist_ok=True)
+            sessions_root = self.isolated_sessions_dir
+
         patch_yaml = build_runtime_patch_yaml(
             provider=provider,
             model=model,
             disable_multi_agent=bool(self.cfg.get("disable_multi_agent", True)),
+            sessions_root=sessions_root,
+            custom_provider=self.cfg.get("custom_provider"),
         )
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".yml", prefix="dsh-bridge-patch-", delete=False, encoding="utf-8"
@@ -1022,12 +1140,18 @@ class DSHBridge:
             "headless",
             "--patch",
             str(patch_path),
+        ]
+        for extra_patch in self.cfg.get("extra_patches") or []:
+            ep = Path(str(extra_patch)).expanduser()
+            if ep.is_file():
+                cmd.extend(["--patch", str(ep)])
+        cmd.extend([
             "--json",
             "--permission-mode",
             perm_mode,
             "--approval-policy",
             approval_policy,
-        ]
+        ])
         if session_id:
             cmd.extend(["--session-id", session_id])
         for d in add_dirs or []:
@@ -1106,19 +1230,92 @@ class DSHBridge:
         return None
 
     def _find_session_events_file(self, session_id: str) -> Optional[Path]:
-        sessions_root = self.dsh_home / "sessions"
-        if not sessions_root.is_dir() or not session_id:
+        if not session_id:
             return None
-        direct = sessions_root / session_id / "events.jsonl"
-        if direct.is_file():
-            return direct
-        for candidate in sessions_root.rglob("events.jsonl"):
-            if candidate.parent.name == session_id:
-                return candidate
-        for candidate in sessions_root.rglob(f"{session_id}*.jsonl"):
-            if candidate.is_file():
-                return candidate
+        roots: List[Path] = []
+        if (self.cfg.get("sessions") or {}).get("isolate", True):
+            roots.append(self.isolated_sessions_dir)
+        roots.append(self.dsh_home / "sessions")
+
+        for sessions_root in roots:
+            if not sessions_root.is_dir():
+                continue
+            direct = sessions_root / session_id / "events.jsonl"
+            if direct.is_file():
+                return direct
+            for candidate in sessions_root.rglob("events.jsonl"):
+                if candidate.parent.name == session_id:
+                    return candidate
+            for candidate in sessions_root.rglob(f"{session_id}*.jsonl"):
+                if candidate.is_file():
+                    return candidate
         return None
+
+    def _delete_isolated_session_files(self, session_id: str) -> bool:
+        """Delete persisted files for session_id ONLY if located inside isolated_sessions_dir."""
+        if not session_id or not self.isolated_sessions_dir.is_dir():
+            return False
+        iso_root = self.isolated_sessions_dir.resolve()
+        deleted = False
+
+        def _is_within_iso(p: Path) -> bool:
+            try:
+                resolved = p.resolve()
+                return resolved != iso_root and resolved.is_relative_to(iso_root)
+            except Exception:
+                return False
+
+        for candidate in list(self.isolated_sessions_dir.rglob("events.jsonl")):
+            if candidate.parent.name == session_id and _is_within_iso(candidate.parent):
+                parent_slug = candidate.parent.parent
+                shutil.rmtree(candidate.parent, ignore_errors=True)
+                deleted = True
+                if _is_within_iso(parent_slug) and not any(parent_slug.iterdir()):
+                    try:
+                        parent_slug.rmdir()
+                    except Exception:
+                        pass
+
+        for candidate in list(self.isolated_sessions_dir.rglob(f"{session_id}*.jsonl")):
+            if candidate.is_file() and _is_within_iso(candidate):
+                try:
+                    candidate.unlink()
+                    deleted = True
+                except Exception:
+                    pass
+        return deleted
+
+    def prune_expired_isolated_sessions(self, now: Optional[datetime.datetime] = None) -> List[str]:
+        """Remove idle non-active session artifacts in isolated_sessions_dir older than retention_days."""
+        sess_cfg = self.cfg.get("sessions") or {}
+        retention_days = int(sess_cfg.get("retention_days") or 0)
+        if retention_days <= 0 or not self.isolated_sessions_dir.is_dir():
+            return []
+
+        cutoff_ts = (now or utc_now()).timestamp() - (retention_days * 86400.0)
+        with self._lock:
+            active_ids = {sid for sid, t in self._turns.items() if t.status == "in_progress"}
+
+        pruned: List[str] = []
+        iso_root = self.isolated_sessions_dir.resolve()
+        for ev_file in list(self.isolated_sessions_dir.rglob("events.jsonl")):
+            sess_dir = ev_file.parent
+            sid = sess_dir.name
+            if sid in active_ids:
+                continue
+            try:
+                if ev_file.stat().st_mtime < cutoff_ts and sess_dir.resolve().is_relative_to(iso_root):
+                    parent_slug = sess_dir.parent
+                    shutil.rmtree(sess_dir, ignore_errors=True)
+                    pruned.append(sid)
+                    if parent_slug.resolve() != iso_root and not any(parent_slug.iterdir()):
+                        try:
+                            parent_slug.rmdir()
+                        except Exception:
+                            pass
+            except Exception:
+                continue
+        return pruned
 
     def _clone_session_for_fork(self, parent_session_id: str) -> Optional[str]:
         src_file = self._find_session_events_file(parent_session_id)
@@ -1258,13 +1455,7 @@ class DSHBridge:
                 if isinstance(reason, dict) and reason.get("kind") == "error":
                     err = reason.get("error") or {}
                     turn.error_message = str(err.get("message") or err or "DSH error")
-                    if turn.status == "in_progress":
-                        turn.status = "failed"
-                elif turn.status == "in_progress":
-                    turn.status = "completed"
-                turn.finished_at = utc_now()
-                self._record_turn_ledger_locked(turn)
-                turn.cond.notify_all()
+                    turn._final_failed = True  # type: ignore[attr-defined]
                 return
 
             guard = self._evaluate_mid_turn_guards_locked(turn)
@@ -1357,15 +1548,21 @@ class DSHBridge:
                         pass
             if turn.patch_file:
                 turn.patch_file.unlink(missing_ok=True)
+            if (
+                turn.fork_mode == "physical_clone"
+                and bool((self.cfg.get("sessions") or {}).get("auto_cleanup_fork_review", True))
+                and not turn.session_id.startswith("pending-")
+            ):
+                self._delete_isolated_session_files(turn.session_id)
             with turn.cond:
                 if turn.status == "in_progress":
-                    if rc == 0:
-                        turn.status = "completed"
-                    else:
+                    if getattr(turn, "_final_failed", False) or rc != 0:
                         turn.status = "failed"
                         if not turn.error_message:
                             tail = "\n".join(stderr_lines[-5:]) if stderr_lines else f"exit code {rc}"
                             turn.error_message = f"dsh exited with {rc}: {tail}"
+                    else:
+                        turn.status = "completed"
                     turn.finished_at = utc_now()
                     self._record_turn_ledger_locked(turn)
                 turn.cond.notify_all()
@@ -1428,6 +1625,7 @@ class DSHBridge:
             conversation_id=effective_cid,
             max_return_chars=max_return_chars,
             full_output_dir=full_output_dir,
+            sanitize_outputs=bool((self.cfg.get("security") or {}).get("sanitize_outputs", True)),
             allow_heavy_turn=allow_heavy_turn,
             escalated_effort=(role == "code" and effort in ("high", "xhigh", "max")),
             fork_mode=fork_mode,
@@ -1558,8 +1756,50 @@ class DSHBridge:
         while not self._stop_event.wait(timeout=poll):
             try:
                 self.run_auto_compact_sweep()
+                self.prune_expired_isolated_sessions()
             except Exception as exc:
                 log_err(f"Watchdog sweep error: {exc}")
+
+    def run_doctor(self) -> Dict[str, Any]:
+        """Run 0-token health diagnostics across DSH CLI, auth, session isolation, and telemetry."""
+        checks: List[Dict[str, Any]] = []
+        warnings: List[str] = []
+
+        launch_cmd, _ = resolve_dsh_launch(self.base_cmd)
+        first = launch_cmd[0] if launch_cmd else ""
+        cmd_ok = bool(first) and (Path(first).is_file() or shutil.which(first) is not None)
+        checks.append({"name": "dsh_cli", "ok": cmd_ok, "detail": launch_cmd})
+        if not cmd_ok:
+            warnings.append(f"DSH executable not found: {first}")
+
+        provider = self._effective_provider()
+        checks.append({"name": "provider", "ok": bool(provider), "detail": provider})
+
+        sess_cfg = self.cfg.get("sessions") or {}
+        iso_enabled = bool(sess_cfg.get("isolate", True))
+        iso_ok = True
+        if iso_enabled:
+            try:
+                self.isolated_sessions_dir.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                iso_ok = False
+                warnings.append(f"Cannot create isolated_sessions_dir: {exc}")
+        checks.append({"name": "isolated_sessions", "ok": iso_ok, "detail": str(self.isolated_sessions_dir) if iso_enabled else "disabled"})
+
+        agy_ok = self.antigravity_app_data_dir.is_dir()
+        checks.append({"name": "antigravity_telemetry_dir", "ok": agy_ok, "detail": str(self.antigravity_app_data_dir)})
+        if not agy_ok:
+            warnings.append(f"Antigravity app_data_dir not found at {self.antigravity_app_data_dir}")
+
+        for ep in self.cfg.get("extra_patches") or []:
+            p = Path(str(ep)).expanduser()
+            ok = p.is_file()
+            checks.append({"name": f"extra_patch:{p.name}", "ok": ok, "detail": str(p)})
+            if not ok:
+                warnings.append(f"Configured extra_patch missing: {p}")
+
+        overall_ok = all(c["ok"] for c in checks if c["name"] in ("dsh_cli", "provider", "isolated_sessions"))
+        return {"ok": overall_ok, "checks": checks, "warnings": warnings}
 
     # ---------------- MCP Tool Handlers ----------------
 
@@ -1571,7 +1811,9 @@ class DSHBridge:
             "provider": self._effective_provider(),
             "dsh_cmd": self.base_cmd,
             "dsh_home": str(self.dsh_home),
+            "isolated_sessions_dir": str(self.isolated_sessions_dir),
             "config": self.cfg,
+            "doctor": self.run_doctor(),
             "usage_24h": self.ledger.summarize_24h(now=now),
             "active_turns": active_turns,
             "reusable_sessions": self.ledger.reusable_sessions(now=now),
@@ -1741,8 +1983,11 @@ class DSHBridge:
             turn = self._turns.pop(sid, None)
         if turn and turn.status == "in_progress":
             terminate_process_tree(turn.proc)
+        default_del = bool((self.cfg.get("sessions") or {}).get("delete_on_close", True))
+        delete_files = bool(args.get("delete_files", default_del))
+        files_deleted = self._delete_isolated_session_files(sid) if delete_files else False
         self.ledger.append({"kind": "session_closed", "timestamp": utc_iso(), "session_id": sid})
-        return {"status": "closed", "session_id": sid}
+        return {"status": "closed", "session_id": sid, "files_deleted": files_deleted}
 
     def tool_task_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Compare Antigravity vs DSH real token usage for a task or conversation (0 LLM cost)."""
@@ -1945,10 +2190,13 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     },
     {
         "name": "dsh_close",
-        "description": "0-token release/close of a DSH session from active bridge tracking and reusable pool.",
+        "description": "0-token release/close of a DSH session from active bridge tracking, reusable pool, and (when isolated) disk.",
         "inputSchema": {
             "type": "object",
-            "properties": {"session_id": {"type": "string"}},
+            "properties": {
+                "session_id": {"type": "string"},
+                "delete_files": {"type": "boolean", "description": "Delete isolated session files on disk (defaults to config sessions.delete_on_close)."},
+            },
             "required": ["session_id"],
         },
     },
@@ -2013,7 +2261,7 @@ class MCPStdioServer:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "dsh-bridge", "version": "0.2.0"},
+                    "serverInfo": {"name": "dsh-bridge", "version": "0.3.0"},
                 },
             }
         if method == "ping":

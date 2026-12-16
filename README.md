@@ -18,7 +18,9 @@
 
 `DSH-Bridge` lets **Antigravity** act as architect, contract designer, and final auditor while offloading as much verifiable execution work (`explore`, `code`, `write`, `review`, `brainstorm`) as possible to **DeepSeek Harness (`dsh`)** without sacrificing quality or context hygiene:
 
-- **Automatic Headless Auth & Multi-Agent Isolation (`--patch`)**: Injects a per-turn temporary Cordis `--patch` YAML unlocking your signed-in desktop `deepseek-account` (or `deepseek-official` API key) and disabling nested `subagent` / `agent-team` plugins (`disable_multi_agent: true`).
+- **Automatic Headless Auth, Session Isolation & Multi-Agent Guard (`--patch`)**: Injects a per-turn Cordis `--patch` YAML unlocking your signed-in `deepseek-account` (or `deepseek-official` / private OpenAI-compatible `custom_provider`), redirecting worker session persistence to an isolated bridge directory (`sessions.isolate: true`, zero clutter in your DSH Desktop sidebar, with automatic fork cleanup & 7-day TTL pruning), and disabling nested `subagent` / `agent-team` plugins (`disable_multi_agent: true`).
+- **Credential & Secret Sanitization (`security.sanitize_outputs`)**: Redacts API keys, `Bearer` headers, JWTs, private key blocks, and signed URLs from DSH outputs and error messages before returning or spilling to disk.
+- **Built-in `doctor` Diagnostics**: `dsh_status` and `python3 scripts/setup.py --doctor` verify DSH CLI resolution, provider, isolated session storage, and telemetry paths at 0 token cost.
 - **5 Specialized Roles (`explore`, `code`, `write`, `review`, `brainstorm`)**: Route read-only codebase surveys (`explore`), multi-file coding & test loops (`code`), disk-first long-form writing (`write`), and `deepseek-reasoner` audits/root-cause analysis (`review` / `brainstorm`) cleanly.
 - **Anti-Bloat Output Spillover (`max_return_chars`)**: Oversized DSH outputs automatically spill to disk (`full_output_path`) while returning a bounded head+tail summary (`final_text_truncated: true`) so DSH never floods Antigravity's context window.
 - **Dual-Side Per-Task Token Telemetry (`dsh_task_report` + `scripts/task_report.py`)**: Reads Antigravity's native `transcript.jsonl` (`input_tokens`, `cache_read_tokens`, `output_tokens`) alongside DSH's `.dsh_bridge_ledger.jsonl` at **0 LLM orchestration cost** to report exact per-task / per-conversation token ratios and DSH offload share.
@@ -52,7 +54,7 @@ cd DSH-Bridge
 | `dsh_steer` | DSH turn | Interrupt (if running) and resume the same `session_id` with mid-turn steering instructions. |
 | `dsh_fork_review` | DSH turn | Clone an existing session into a strictly `read-only` review session without polluting the parent transcript. |
 | `dsh_interrupt` | 0 tokens | Idempotently interrupt an active turn while keeping the persisted `session_id`. |
-| `dsh_close` | 0 tokens | Stop tracking and retire a session from the reusable pool. |
+| `dsh_close` | 0 tokens | Stop tracking, retire from reusable pool, and delete isolated session files on disk. |
 | `dsh_task_report` | **0 LLM cost** | Exact dual-side token comparison (Antigravity `transcript.jsonl` vs DSH ledger) by `task_id` or `conversation_id`. |
 
 You can also inspect dual-side tokens directly from the terminal with **0 tokens**:

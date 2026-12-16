@@ -12,6 +12,7 @@ Use this skill when the user asks to leverage DeepSeek / DSH for research, imple
 - **Authorization**: Only delegate via `dsh_start` / `dsh_fork_review` when the user requested DSH/DeepSeek or approved the delegation plan. (`dsh_status` and `dsh_task_report` are 0-LLM-cost and always safe.)
 - **Budget hard stops**: Never set `allow_24h_overage`, `allow_heavy_turn`, or `allow_escalated` without explicit user consent.
 - **2-Steer takeover redline**: If DSH fails to converge on the same bug/section after 2 `dsh_steer` attempts, Antigravity takes over directly to resolve the root cause.
+- **Session isolation & sanitization**: Bridge turns persist to an isolated `dsh_sessions/` directory (`sessions.isolate: true`) and redact secrets before returning (`security.sanitize_outputs: true`). Call `dsh_close` when finished to clean up completed worker sessions.
 
 ## Standard Workflow
 

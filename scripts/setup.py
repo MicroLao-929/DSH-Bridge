@@ -17,7 +17,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "server") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "server"))
 
-from dsh_bridge_mcp import DEFAULT_CONFIG, detect_default_provider, resolve_dsh_base_cmd, resolve_dsh_home  # noqa: E402
+from dsh_bridge_mcp import (  # noqa: E402
+    DEFAULT_CONFIG,
+    DSHBridge,
+    detect_default_provider,
+    resolve_dsh_base_cmd,
+    resolve_dsh_home,
+)
 
 PLUGIN_COPY_ITEMS = [
     "plugin.json",
@@ -198,8 +204,18 @@ def main() -> None:
     parser.add_argument("--workspace", default="")
     parser.add_argument("--provider", default="")
     parser.add_argument("--enable-fleet-monitor", action="store_true")
+    parser.add_argument("--doctor", action="store_true", help="Run 0-token health diagnostics and exit")
     parser.add_argument("--yes", action="store_true", help="Run non-interactively with recommended defaults")
     args = parser.parse_args()
+
+    if args.doctor:
+        bridge = DSHBridge(start_watchdog=False)
+        try:
+            report = bridge.run_doctor()
+        finally:
+            bridge.shutdown()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise SystemExit(0 if report.get("ok") else 1)
 
     target = args.target
     if not args.yes and sys.stdin.isatty():
