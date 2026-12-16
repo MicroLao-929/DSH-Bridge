@@ -1,7 +1,7 @@
 {
   "name": "dsh-bridge",
   "displayName": "DSH Bridge",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Quality-first MCP bridge connecting Gemini / Antigravity to DeepSeek Harness (dsh headless): isolated sessions with auto-cleanup, credential sanitization, explore/code/write/review roles, custom provider support, budget guardrails, and dual-side task token reporting.",
   "logo": "assets/logo.svg",
   "author": {

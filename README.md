@@ -31,6 +31,15 @@
 
 ---
 
+## v0.3.1 — Default Auto-Offload & Plan/Execute Delegation
+
+- **Default Auto-Offload**: When `dsh-bridge` is installed and healthy (`doctor.ok == true`), DSH is the default execution engine for heavy deterministic work—`explore` for long papers/PDFs, large codebase surveys, call-chain tracing, and log analysis; `code` for code changes > ~15 lines, multi-file features/refactors, tests, and build/test loops; `write` for long-form articles, technical translations, structured literature summaries, and report/PPT drafts; `review`/`brainstorm` via `dsh_fork_review` for independent first-pass audits and deep root-cause work—without requiring the user to mention "DSH" or "DeepSeek" on every prompt.
+- **Plan/Execute Integration (Anti-Bypass)**: In Plan/Execute two-phase mode, Planning turns output a concise **DSH-Delegation Plan** (architecture/invariants + 5-Element Contract + verification commands) instead of embedding large code, full translations, or long prose for manual `edit_file`; the Execution turn runs `dsh_start` -> `dsh_wait` -> (`dsh_fork_review`) -> local verification -> `dsh_close` -> `dsh_task_report`.
+- **Direct-Edit Whitelist & Preserved Guardrails**: Antigravity edits directly only for trivial edits (<= ~15 lines in a single file), pure Q&A/alignment/final acceptance, `dsh-bridge` unavailable (`doctor.ok == false`), or the 2-Steer Takeover Redline. Explicit confirmation remains required only for destructive/irreversible actions, ambiguous scope/architecture choices, `hard_budget_stop` overrides (`allow_24h_overage`, `allow_heavy_turn`, `allow_escalated`), and unattended overnight/scheduled loops.
+- **Cross-Host Discipline**: For repositories on a remote Linux host, clone/sync a local working copy for DSH `workspace-write` (then sync/push back) or delegate via remote workspace/SSH rather than falling back to manual Antigravity editing.
+
+---
+
 ## Quick Start
 
 ```bash
@@ -68,7 +77,7 @@ python3 scripts/task_report.py --task-id feat-auth-refactor
 ## Testing & License
 
 ```bash
-python3 tests/test_dsh_bridge.py -v
+python3 -m unittest discover -s tests -v
 ```
 
 Licensed under [MIT](LICENSE).

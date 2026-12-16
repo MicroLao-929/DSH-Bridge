@@ -31,6 +31,15 @@
 
 ---
 
+## v0.3.1 — 默认自动卸载与 Plan/Execute 委派集成
+
+- **Default Auto-Offload（默认自动卸载）**：只要 `dsh-bridge` 已安装且健康（`doctor.ok == true`），DSH 即为重体力确定性工作的默认执行引擎——`explore` 负责长论文/PDF/文档分析蒸馏、大仓库调研、调用链追踪与日志分析；`code` 负责超过约 15 行的代码改动、多文件功能实现/重构、测试编写与构建测试闭环；`write` 负责长文写作、技术翻译、结构化文献综述及报告/PPT 草稿；`review`/`brainstorm`（`dsh_fork_review`）负责中高风险改动的独立初审与深度定根因——无需用户每轮显式提及 “DSH” 或 “DeepSeek”。
+- **Plan/Execute 模式集成（防绕过规则）**：在 Plan/Execute 两阶段模式下，Planning 轮次不得把大段代码实现、整篇论文翻译或长文塞进计划让内置执行模型手工 `edit_file`，而必须输出精简的 **DSH-Delegation Plan**（架构/不变量 + 5 要素契约 + 验证命令），指示 Execution 轮次执行 `dsh_start` -> `dsh_wait` -> (`dsh_fork_review`) -> 本地验证 -> `dsh_close` -> `dsh_task_report`。
+- **直接编辑白名单与保留护栏**：Antigravity 仅在以下 4 种情况直接编辑：单文件 ≤ 约 15 行的琐碎修改；纯问答、架构/需求对齐或最终 diff/证据验收；`dsh-bridge` 不可用（`doctor.ok == false`）；触发 2 次 `dsh_steer` 接管红线。显式用户确认仍仅适用于破坏性/不可逆操作、范围/架构歧义、`hard_budget_stop` 覆盖（`allow_24h_overage`、`allow_heavy_turn`、`allow_escalated`）以及无人值守过夜/定时循环。
+- **跨主机/远程工作区纪律**：目标仓库位于远程 Linux 主机而 `dsh-bridge` 在本地运行时，不得为图方便退回 Antigravity 手工编辑；应克隆/同步本地工作副本供 DSH `workspace-write` 使用（完成后同步/推回），或通过远程工作区/SSH 委派。
+
+---
+
 ## 快速安装
 
 ```bash
@@ -68,7 +77,7 @@ python3 scripts/task_report.py --task-id feat-auth-refactor
 ## 离线测试与协议
 
 ```bash
-python3 tests/test_dsh_bridge.py -v
+python3 -m unittest discover -s tests -v
 ```
 
 [MIT License](LICENSE)
